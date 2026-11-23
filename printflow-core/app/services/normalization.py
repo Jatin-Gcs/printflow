@@ -49,10 +49,6 @@ def normalize_raster_to_a4(source_image_path: Path, output_pdf_path: Path) -> in
 def convert_office_to_pdf(source_office_path: Path, output_dir: Path) -> Path:
     """
     Converts DOCX/DOC/ODT, PPTX/PPT/ODP, and XLSX/XLS/ODS/CSV to PDF using process-isolated headless LibreOffice.
-    Selects the optimal export filter:
-      - Calc for spreadsheets
-      - Impress for presentations
-      - Writer for documents
     """
     if not source_office_path.exists():
         raise FileNotFoundError(f"Source office file missing: {source_office_path}")
@@ -114,6 +110,27 @@ def normalize_pdf_document(source_pdf_path: Path, output_pdf_path: Path) -> Tupl
     doc.save(str(output_pdf_path), garbage=4, deflate=True)
     doc.close()
     return page_count, False
+
+def unlock_pdf_document(source_pdf_path: Path, output_pdf_path: Path, password: str) -> int:
+    """
+    Attempts to decrypt a password-protected PDF using the supplied password
+    and writes an unencrypted, print-ready copy to output_pdf_path.
+    """
+    if not source_pdf_path.exists():
+        raise FileNotFoundError("Original protected PDF is no longer on disk.")
+
+    doc = pymupdf.open(source_pdf_path)
+    if doc.is_encrypted:
+        auth_result = doc.authenticate(password)
+        if not auth_result:
+            doc.close()
+            raise ValueError("Incorrect PDF password.")
+
+    page_count = doc.page_count
+    output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(output_pdf_path), garbage=4, deflate=True)
+    doc.close()
+    return page_count
 
 def normalize_any_document(source_path: Path, output_pdf_path: Path) -> Tuple[int, bool, bool]:
     """Unified entry point for document normalization (Images, PDFs, Docs, PPT/PPTX, Excel)."""

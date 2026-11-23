@@ -7,6 +7,7 @@ import {
   FileSpreadsheet,
   Image as ImageIcon,
   Lock,
+  Unlock,
   Clock,
   RefreshCw,
   Layers,
@@ -100,11 +101,20 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
   const [editSimplex, setEditSimplex] = useState('2.00');
   const [editDuplex, setEditDuplex] = useState('3.00');
 
-  // In-App Lightbox State
-  const [lightboxDoc, setLightboxDoc] = useState<{ id: string; filename: string; blobUrl: string } | null>(null);
+  // In-App Lightbox & Password Unlock State
+  const [lightboxDoc, setLightboxDoc] = useState<{
+    id: string;
+    filename: string;
+    blobUrl: string;
+    isEncrypted: boolean;
+  } | null>(null);
+  const [pdfPassword, setPdfPassword] = useState('');
+  const [unlockError, setUnlockError] = useState('');
+  const [isUnlocking, setIsUnlocking] = useState(false);
 
   const [isConnected, setIsConnected] = useState(false);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+  const [isDownloadingZip, setIsDownloadingZip] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const profileMenuRef = useRef<HTMLDivElement>(null);
@@ -136,10 +146,20 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
     const ws = new WebSocket(wsUrl);
     socketRef.current = ws;
 
+    const pingTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send('PING');
+      }
+    }, 25000);
+
     ws.onopen = () => setIsConnected(true);
     ws.onclose = () => setIsConnected(false);
 
     ws.onmessage = (event) => {
+      if (typeof event.data !== 'string' || event.data === 'PONG' || !event.data.startsWith('{')) {
+        return;
+      }
+
       try {
         const msg = JSON.parse(event.data);
         if (msg.event === 'INITIAL_SNAPSHOT') {
@@ -177,12 +197,15 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
             if (onLogout) onLogout();
           }
         }
-      } catch (err) {
-        console.error('Socket decoding error:', err);
+      } catch {
+        // Ignore malformed non-application socket frames
       }
     };
 
-    return () => ws.close();
+    return () => {
+      clearInterval(pingTimer);
+      ws.close();
+    };
   }, [WS_BASE, selectedSessionId, shopId, onLogout]);
 
   const executeLogoutWhatsApp = async () => {
@@ -272,26 +295,58 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
     ? sessions[selectedSessionId]
     : displayedList[0] || null;
 
-  // Single document source download
-  const handleDownloadSourceDoc = (docId: string) => {
+  // Single document source download with clean error handling
+  const handleDownloadSourceDoc = async (doc: DocumentMetadata) => {
     if (!activeSession) return;
-    const url = `${API_BASE}/api/v1/sessions/${activeSession.session_id}/documents/${docId}/source?shop_id=${shopId}`;
-    const link = document.createElement('a');
-    link.href = url;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    try {
+      const url = `${API_BASE}/api/v1/sessions/${activeSession.session_id}/documents/${doc.id}/source?shop_id=${shopId}`;
+      const response = await fetch(url);
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({ detail: 'File unavailable or auto-purged.' }));
+        throw new Error(errData.detail || 'Download failed.');
+      }
+
+      const blob = await response.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = doc.original_filename || 'document';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+    } catch (err: any) {
+      alert(`Download notice: ${err.message}`);
+    }
   };
 
-  // Download All Sources as a single .ZIP archive
-  const handleDownloadAllZip = () => {
-    if (!activeSession) return;
-    const url = `${API_BASE}/api/v1/sessions/${activeSession.session_id}/download-zip?shop_id=${shopId}`;
-    const link = document.createElement('a');
-    link.href = url;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+  // Download All Sources as a single .ZIP archive with clean error handling
+  const handleDownloadAllZip = async () => {
+    if (!activeSession || isDownloadingZip) return;
+    setIsDownloadingZip(true);
+    try {
+      const url = `${API_BASE}/api/v1/sessions/${activeSession.session_id}/download-zip?shop_id=${shopId}`;
+      const response = await fetch(url);
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({ detail: 'Unable to generate ZIP archive.' }));
+        throw new Error(errData.detail || 'ZIP creation failed.');
+      }
+
+      const blob = await response.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const cleanDigits = activeSession.customer_phone.replace(/[^0-9]/g, '') || activeSession.session_id.slice(0, 8);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = `PrintFlow_${cleanDigits}_Sources.zip`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+    } catch (err: any) {
+      alert(`ZIP Download notice: ${err.message}`);
+    } finally {
+      setIsDownloadingZip(false);
+    }
   };
 
   const handlePreviewAndPrintMaster = async () => {
@@ -300,7 +355,10 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
     try {
       const url = `${API_BASE}/api/v1/sessions/${activeSession.session_id}/download?shop_id=${shopId}`;
       const response = await fetch(url);
-      if (!response.ok) throw new Error('Failed to compile master document.');
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({ detail: 'Failed to compile master document.' }));
+        throw new Error(errData.detail || 'Failed to compile master document.');
+      }
 
       const blob = await response.blob();
       const blobUrl = URL.createObjectURL(blob);
@@ -316,8 +374,8 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
       }
 
       setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
-    } catch (err) {
-      alert(`Preview error: ${err}`);
+    } catch (err: any) {
+      alert(`Preview notice: ${err.message}`);
     } finally {
       setIsPreviewLoading(false);
     }
@@ -328,7 +386,10 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
     try {
       const url = `${API_BASE}/api/v1/sessions/${activeSession.session_id}/download?shop_id=${shopId}`;
       const response = await fetch(url);
-      if (!response.ok) throw new Error('Failed to fetch master PDF.');
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({ detail: 'Failed to fetch master PDF.' }));
+        throw new Error(errData.detail || 'Failed to fetch master PDF.');
+      }
       const blob = await response.blob();
       const link = document.createElement('a');
       link.href = URL.createObjectURL(blob);
@@ -336,8 +397,8 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-    } catch (err) {
-      alert(`Download failed: ${err}`);
+    } catch (err: any) {
+      alert(`Download notice: ${err.message}`);
     }
   };
 
@@ -375,7 +436,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
         }
       }
 
-      if (e.key === '/' && document.activeElement !== searchInputRef.current) {
+      if (e.key === '/' && document.activeElement !== searchInputRef.current && !lightboxDoc) {
         e.preventDefault();
         searchInputRef.current?.focus();
       }
@@ -400,6 +461,8 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
 
   const openLightbox = async (doc: DocumentMetadata) => {
     if (!activeSession) return;
+    setPdfPassword('');
+    setUnlockError('');
     try {
       const url = `${API_BASE}/api/v1/sessions/${activeSession.session_id}/documents/${doc.id}/preview?shop_id=${shopId}`;
       const response = await fetch(url);
@@ -407,9 +470,58 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
 
       const blob = await response.blob();
       const blobUrl = URL.createObjectURL(blob);
-      setLightboxDoc({ id: doc.id, filename: doc.original_filename, blobUrl });
+      setLightboxDoc({
+        id: doc.id,
+        filename: doc.original_filename,
+        blobUrl,
+        isEncrypted: doc.is_encrypted
+      });
     } catch (err) {
       alert(`Lightbox error: ${err}`);
+    }
+  };
+
+  const handleUnlockPdf = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeSession || !lightboxDoc || !pdfPassword.trim()) return;
+
+    setIsUnlocking(true);
+    setUnlockError('');
+    try {
+      const unlockUrl = `${API_BASE}/api/v1/sessions/${activeSession.session_id}/documents/${lightboxDoc.id}/unlock?shop_id=${shopId}`;
+      const res = await fetch(unlockUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: pdfPassword })
+      });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({ detail: 'Incorrect password.' }));
+        throw new Error(errData.detail || 'Incorrect password.');
+      }
+
+      // Reload decrypted preview PDF
+      const previewUrl = `${API_BASE}/api/v1/sessions/${activeSession.session_id}/documents/${lightboxDoc.id}/preview?shop_id=${shopId}&t=${Date.now()}`;
+      const previewRes = await fetch(previewUrl);
+      if (!previewRes.ok) throw new Error('Unlocked, but failed to load preview.');
+
+      const blob = await previewRes.blob();
+      const newBlobUrl = URL.createObjectURL(blob);
+
+      if (lightboxDoc.blobUrl) {
+        URL.revokeObjectURL(lightboxDoc.blobUrl);
+      }
+
+      setLightboxDoc({
+        ...lightboxDoc,
+        blobUrl: newBlobUrl,
+        isEncrypted: false
+      });
+      setPdfPassword('');
+    } catch (err: any) {
+      setUnlockError(err.message || 'Incorrect password.');
+    } finally {
+      setIsUnlocking(false);
     }
   };
 
@@ -418,6 +530,8 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
       URL.revokeObjectURL(lightboxDoc.blobUrl);
     }
     setLightboxDoc(null);
+    setPdfPassword('');
+    setUnlockError('');
   };
 
   // US-5.1: Per-Document Ceiling Aggregation Duplex Math
@@ -428,7 +542,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
     let physicalSheets = 0;
 
     activeSession.documents.forEach((d) => {
-      if (!d.is_corrupted) {
+      if (!d.is_corrupted && !d.is_encrypted) {
         totalPages += d.page_count;
         if (batchPrintMode === 'SIMPLEX') {
           physicalSheets += d.page_count;
@@ -445,10 +559,10 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
   }, [activeSession, batchPrintMode, pricing]);
 
   // Distinct Icon Badge Renderer for Supported Document Types
-  const renderDocumentBadge = (filename: string, pageCount: number) => {
+  const renderDocumentBadge = (filename: string, pageCount: number, isEncrypted: boolean) => {
     const ext = filename.split('.').pop()?.toLowerCase() || '';
     const hasCount = pageCount > 0;
-    const countLabel = hasCount ? `${pageCount}P` : '...';
+    const countLabel = isEncrypted ? 'LOCK' : (hasCount ? `${pageCount}P` : '...');
 
     // 1. PowerPoint & Presentation Slides
     if (['ppt', 'pptx', 'odp', 'pps', 'ppsx'].includes(ext)) {
@@ -903,6 +1017,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
                   {/* Download All (.zip) Button */}
                   <button
                     onClick={handleDownloadAllZip}
+                    disabled={isDownloadingZip}
                     className={`flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-bold transition shadow-xs ${
                       isDark
                         ? 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'
@@ -910,8 +1025,8 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
                     }`}
                     title="Download all original customer files in a single .ZIP archive"
                   >
-                    <FolderArchive className="w-4 h-4 text-amber-500" />
-                    <span>Download All (.zip)</span>
+                    <FolderArchive className={`w-4 h-4 text-amber-500 ${isDownloadingZip ? 'animate-pulse' : ''}`} />
+                    <span>{isDownloadingZip ? 'Zipping...' : 'Download All (.zip)'}</span>
                   </button>
 
                   {/* Dedicated Handover Action */}
@@ -948,7 +1063,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
                           className="cursor-pointer"
                           title="Click to view full preview"
                         >
-                          {renderDocumentBadge(doc.original_filename, doc.page_count)}
+                          {renderDocumentBadge(doc.original_filename, doc.page_count, doc.is_encrypted)}
                         </div>
 
                         <div>
@@ -962,15 +1077,23 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
                               {doc.original_filename}
                             </span>
                             {doc.is_encrypted && (
-                              <span className="text-[10px] font-mono px-2 py-0.5 rounded-md font-bold bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 border border-rose-300 dark:border-rose-800/70 flex items-center gap-1">
-                                <Lock className="w-3 h-3" /> Protected
-                              </span>
+                              <button
+                                onClick={() => openLightbox(doc)}
+                                className="text-[10px] font-mono px-2 py-0.5 rounded-md font-bold bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300 border border-rose-300 dark:border-rose-800/70 flex items-center gap-1 hover:opacity-80 cursor-pointer"
+                                title="Click to enter password and unlock"
+                              >
+                                <Lock className="w-3 h-3" /> Protected — Click to Unlock
+                              </button>
                             )}
                           </div>
                           <span className={`text-xs font-mono font-semibold mt-0.5 block ${
                             isDark ? 'text-slate-300' : 'text-slate-600'
                           }`}>
-                            {hasPageCount ? `${doc.page_count} Page${doc.page_count !== 1 ? 's' : ''}` : 'Counting pages...'} • A4 Standard
+                            {doc.is_encrypted
+                              ? 'Password locked • Click Inspect to unlock'
+                              : hasPageCount
+                                ? `${doc.page_count} Page${doc.page_count !== 1 ? 's' : ''} • A4 Standard`
+                                : 'Counting pages... • A4 Standard'}
                           </span>
                         </div>
                       </div>
@@ -978,7 +1101,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
                       {/* Right Row Actions: Direct Source Download & Inspect */}
                       <div className="flex items-center gap-2">
                         <button
-                          onClick={() => handleDownloadSourceDoc(doc.id)}
+                          onClick={() => handleDownloadSourceDoc(doc)}
                           className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition ${
                             isDark
                               ? 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'
@@ -993,14 +1116,16 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
                         <button
                           onClick={() => openLightbox(doc)}
                           className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition ${
-                            isDark
-                              ? 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'
-                              : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-700 shadow-xs'
+                            doc.is_encrypted
+                              ? 'border-rose-500/50 bg-rose-600 hover:bg-rose-500 text-white shadow-xs'
+                              : isDark
+                                ? 'border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200'
+                                : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-700 shadow-xs'
                           }`}
                           title="Inspect document"
                         >
-                          <Eye className="w-3.5 h-3.5 text-slate-400" />
-                          <span>Inspect</span>
+                          {doc.is_encrypted ? <Lock className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5 text-slate-400" />}
+                          <span>{doc.is_encrypted ? 'Unlock & Inspect' : 'Inspect'}</span>
                         </button>
                       </div>
                     </div>
@@ -1127,7 +1252,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
         </div>
       )}
 
-      {/* In-App Lightbox Modal Preview */}
+      {/* In-App Lightbox Modal Preview with Password Unlock Bar */}
       {lightboxDoc && (
         <div 
           onClick={closeLightbox}
@@ -1171,6 +1296,52 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
                 </button>
               </div>
             </div>
+
+            {/* Password Unlock Bar for Encrypted PDFs */}
+            {lightboxDoc.isEncrypted && (
+              <form
+                onSubmit={handleUnlockPdf}
+                className={`px-6 py-3 border-b flex flex-wrap items-center justify-between gap-3 shrink-0 ${
+                  isDark
+                    ? 'bg-rose-950/40 border-rose-800/70 text-rose-200'
+                    : 'bg-rose-50 border-rose-200 text-rose-900'
+                }`}
+              >
+                <div className="flex items-center gap-2 text-xs font-semibold">
+                  <Lock className="w-4 h-4 text-rose-500 shrink-0" />
+                  <span>This PDF is password protected. Enter customer PIN/password to unlock:</span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    autoFocus
+                    placeholder="Enter PDF password..."
+                    value={pdfPassword}
+                    onChange={(e) => setPdfPassword(e.target.value)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-mono border outline-none transition w-48 ${
+                      isDark
+                        ? 'bg-slate-900 border-slate-700 text-white focus:border-rose-500'
+                        : 'bg-white border-rose-300 text-slate-900 focus:border-rose-600'
+                    }`}
+                  />
+                  <button
+                    type="submit"
+                    disabled={isUnlocking || !pdfPassword.trim()}
+                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-bold shadow-sm transition cursor-pointer"
+                  >
+                    <Unlock className="w-3.5 h-3.5" />
+                    <span>{isUnlocking ? 'Unlocking...' : 'Unlock & Preview'}</span>
+                  </button>
+                </div>
+
+                {unlockError && (
+                  <p className="w-full text-[11px] font-mono font-bold text-rose-600 dark:text-rose-400">
+                    {unlockError}
+                  </p>
+                )}
+              </form>
+            )}
 
             <div className="flex-1 bg-slate-950 flex items-center justify-center overflow-hidden p-2">
               <iframe

@@ -3,6 +3,7 @@ import math
 import os
 import tempfile
 import time
+import urllib.parse
 import uuid
 import zipfile
 import asyncio
@@ -28,7 +29,7 @@ from app.models.schemas import (
     DispatchRequest
 )
 from app.websocket.connection_manager import ws_manager
-from app.services.normalization import normalize_any_document
+from app.services.normalization import normalize_any_document, unlock_pdf_document
 from app.services.parity_engine import ParityQueueEngine
 from app.services.spooler_factory import get_spool_manager
 from app.services.cleaner import EphemeralStorageManager
@@ -48,9 +49,35 @@ class PricingConfig(BaseModel):
     rate_simplex: float = 2.0
     rate_duplex: float = 3.0
 
+class UnlockRequest(BaseModel):
+    password: str
+
 pricing_settings: Dict[str, PricingConfig] = {}
 
 GATEWAY_SIDECAR_URL = "http://127.0.0.1:3001"
+
+def build_safe_content_disposition(filename: str, disposition: str = "attachment") -> str:
+    """
+    Safely encodes filenames containing non-ASCII/Unicode characters (e.g. Hindi/Gujarati/emojis)
+    so Starlette/HTTP headers never crash with UnicodeEncodeError (500 Internal Server Error).
+    """
+    ascii_fallback = filename.encode("ascii", "ignore").decode("ascii").replace('"', "").strip()
+    if not ascii_fallback:
+        ascii_fallback = "document.bin"
+    utf8_encoded = urllib.parse.quote(filename)
+    return f'{disposition}; filename="{ascii_fallback}"; filename*=UTF-8\'\'{utf8_encoded}'
+
+def recalculate_session_sheets(session: SessionState):
+    s_count = sum(
+        d.page_count for d in session.documents
+        if d.print_mode == PrintMode.SIMPLEX and not d.is_corrupted and not d.is_encrypted
+    )
+    d_count = sum(
+        d.page_count + (1 if d.page_count % 2 != 0 else 0)
+        for d in session.documents
+        if d.print_mode == PrintMode.DUPLEX and not d.is_corrupted and not d.is_encrypted
+    )
+    session.total_sheets = s_count + math.ceil(d_count / 2)
 
 def on_session_purged_callback(session_id: str):
     for shop_id, sessions in shop_sessions.items():
@@ -131,10 +158,7 @@ def process_normalization_background(shop_id: str, session_id: str, payload: Inb
     session.documents.append(doc_meta)
     session.last_activity_at = time.time()
     session.status = SessionStatus.READY
-
-    s_count = sum(d.page_count for d in session.documents if d.print_mode == PrintMode.SIMPLEX and not d.is_corrupted and not d.is_encrypted)
-    d_count = sum(d.page_count + (1 if d.page_count % 2 != 0 else 0) for d in session.documents if d.print_mode == PrintMode.DUPLEX and not d.is_corrupted and not d.is_encrypted)
-    session.total_sheets = s_count + math.ceil(d_count / 2)
+    recalculate_session_sheets(session)
 
     try:
         asyncio.run(ws_manager.broadcast_event(f"SESSION_UPDATED:{shop_id}", session.model_dump()))
@@ -157,16 +181,14 @@ async def operator_websocket(websocket: WebSocket, shop_id: str = Query("default
             "pricing": pricing
         })
         while True:
-            await websocket.receive_text()
+            msg = await websocket.receive_text()
+            if msg == "PING":
+                await websocket.send_text("PONG")
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
 
 @app.get(f"{settings.API_V1_STR}/gateway/status")
 async def get_gateway_status(shop_id: str = "default"):
-    """
-    Returns the live QR code or connection status.
-    If no QR is in memory, it commands the Node sidecar to initialize the socket and actively waits.
-    """
     current_state = gateway_states.get(shop_id)
     if current_state and (current_state.get("qr_image") or current_state.get("status") == "CONNECTED"):
         return current_state
@@ -189,7 +211,6 @@ async def get_gateway_status(shop_id: str = "default"):
     except Exception as e:
         print(f"[GATEWAY] Init request notice: {e}")
 
-    # Actively wait up to 2 seconds for fresh QR emission
     for _ in range(4):
         await asyncio.sleep(0.5)
         st = gateway_states.get(shop_id)
@@ -200,7 +221,6 @@ async def get_gateway_status(shop_id: str = "default"):
 
 @app.post(f"{settings.API_V1_STR}/gateway/reset")
 async def reset_gateway(shop_id: str = Query("default")):
-    """Forcefully destroys any stuck Baileys socket for this shop, clears stale files, and regenerates a fresh QR."""
     gateway_states[shop_id] = {
         "status": "SCAN_REQUIRED",
         "qr_image": None,
@@ -215,7 +235,6 @@ async def reset_gateway(shop_id: str = Query("default")):
     except Exception as e:
         print(f"[GATEWAY] Reset error: {e}")
 
-    # Wait up to 3 seconds for fresh QR emission
     for _ in range(6):
         await asyncio.sleep(0.5)
         st = gateway_states.get(shop_id)
@@ -238,7 +257,6 @@ async def update_gateway_qr_state(payload: Dict[str, Any]):
 
 @app.post(f"{settings.API_V1_STR}/gateway/logout")
 async def logout_gateway(shop_id: str = Query("default")):
-    """Forwards logout to the WhatsApp sidecar and guarantees a 200 OK response to the UI."""
     try:
         requests.post(
             f"{GATEWAY_SIDECAR_URL}/api/gateway/logout",
@@ -307,6 +325,47 @@ async def ingest_inbound_document(payload: Dict[str, Any], bg: BackgroundTasks):
     bg.add_task(process_normalization_background, shop_id, session_id, inbound_obj, doc_id)
     return {"session_id": session_id, "document_id": doc_id, "status": "PROCESSING"}
 
+@app.post(f"{settings.API_V1_STR}/sessions/{{session_id}}/documents/{{doc_id}}/unlock")
+async def unlock_protected_document(
+    session_id: str,
+    doc_id: str,
+    body: UnlockRequest,
+    shop_id: str = Query("default")
+):
+    """Decrypts a password-protected PDF in-place and updates session page/sheet counts."""
+    shop_data = shop_sessions.get(shop_id, {})
+    session = shop_data.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    target_doc = next((d for d in session.documents if d.id == doc_id), None)
+    if not target_doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    src_path = Path(target_doc.source_path) if getattr(target_doc, "source_path", None) else None
+    if not src_path or not src_path.exists():
+        raise HTTPException(status_code=410, detail="Original protected file was already purged from disk.")
+
+    out_pdf = Path(target_doc.normalized_path)
+    try:
+        pages = unlock_pdf_document(src_path, out_pdf, body.password)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Incorrect password. Please ask the customer and retry.")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to unlock PDF: {str(e)}")
+
+    target_doc.is_encrypted = False
+    target_doc.page_count = pages
+    target_doc.print_mode = PrintMode.DUPLEX if pages > 1 else PrintMode.SIMPLEX
+    recalculate_session_sheets(session)
+
+    try:
+        await ws_manager.broadcast_event(f"SESSION_UPDATED:{shop_id}", session.model_dump())
+    except Exception:
+        pass
+
+    return {"status": "UNLOCKED", "page_count": pages, "doc_id": doc_id}
+
 @app.get(f"{settings.API_V1_STR}/sessions/{{session_id}}/documents/{{doc_id}}/preview")
 async def get_document_preview(
     session_id: str,
@@ -319,29 +378,30 @@ async def get_document_preview(
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    target_doc = None
-    for d in session.documents:
-        if d.id == doc_id:
-            target_doc = d
-            break
-
+    target_doc = next((d for d in session.documents if d.id == doc_id), None)
     if not target_doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
     norm_path = target_doc.normalized_path
-    if norm_path and os.path.exists(norm_path):
+    if not target_doc.is_encrypted and norm_path and os.path.exists(norm_path):
         return FileResponse(norm_path, media_type="application/pdf")
 
     fname = target_doc.original_filename or "document.pdf"
     fallback_pdf = os.path.join(tempfile.gettempdir(), f"preview_fallback_{doc_id}.pdf")
 
+    status_line = (
+        "Status: Password Protected\nEnter the document password above to unlock and preview."
+        if target_doc.is_encrypted
+        else "Status: Normalized & Ready to Print"
+    )
+
     try:
         doc = pymupdf.open()
         page = doc.new_page(width=595.276, height=841.89)
         page.insert_text(
-            (72, 100),
-            f"PrintFlow Document Preview\n\nFile: {fname}\nPages: {target_doc.page_count}\nStatus: Normalized & Ready to Print",
-            fontsize=16
+            (72, 120),
+            f"PrintFlow Document Preview\n\nFile: {fname}\nPages: {target_doc.page_count}\n{status_line}",
+            fontsize=15
         )
         doc.save(fallback_pdf)
         doc.close()
@@ -365,18 +425,13 @@ async def download_source_document(
     doc_id: str,
     shop_id: str = Query("default")
 ):
-    """Downloads the original, un-normalized source document."""
+    """Downloads the original, un-normalized source document with Unicode-safe HTTP headers."""
     shop_data = shop_sessions.get(shop_id, {})
     session = shop_data.get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    target_doc = None
-    for d in session.documents:
-        if d.id == doc_id:
-            target_doc = d
-            break
-
+    target_doc = next((d for d in session.documents if d.id == doc_id), None)
     if not target_doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
@@ -385,18 +440,22 @@ async def download_source_document(
         file_path = target_doc.normalized_path
 
     if not file_path or not os.path.exists(file_path):
-        raise HTTPException(status_code=404, detail="Source file unavailable on disk")
+        raise HTTPException(status_code=410, detail="Source file expired and was auto-purged.")
 
     filename = target_doc.original_filename or os.path.basename(file_path)
+    safe_header = build_safe_content_disposition(filename, "attachment")
+
     return FileResponse(
         file_path,
-        filename=filename,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+        headers={
+            "Content-Disposition": safe_header,
+            "Access-Control-Expose-Headers": "Content-Disposition"
+        }
     )
 
 @app.get(f"{settings.API_V1_STR}/sessions/{{session_id}}/download-zip")
 async def download_session_zip(session_id: str, shop_id: str = "default"):
-    """Bundles all original source documents for a customer session into a single .zip file."""
+    """Bundles all original source documents for a customer session into a single .zip file safely."""
     shop_data = shop_sessions.get(shop_id, {})
     session = shop_data.get(session_id)
     if not session or not session.documents:
@@ -404,6 +463,7 @@ async def download_session_zip(session_id: str, shop_id: str = "default"):
 
     zip_buffer = io.BytesIO()
     used_names = set()
+    files_added = 0
 
     with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
         for doc in session.documents:
@@ -413,6 +473,8 @@ async def download_session_zip(session_id: str, shop_id: str = "default"):
 
             if file_path and os.path.exists(file_path):
                 base_name = doc.original_filename or os.path.basename(file_path)
+                # Strip path traversal characters if any
+                base_name = os.path.basename(base_name) or f"file_{doc.id[:6]}"
                 arcname = base_name
 
                 count = 1
@@ -423,16 +485,21 @@ async def download_session_zip(session_id: str, shop_id: str = "default"):
                 used_names.add(arcname)
 
                 zf.write(file_path, arcname=arcname)
+                files_added += 1
+
+    if files_added == 0:
+        raise HTTPException(status_code=410, detail="All session files have already been purged from disk.")
 
     zip_buffer.seek(0)
     clean_phone = "".join(filter(str.isalnum, session.customer_phone)) or session_id[:8]
     zip_filename = f"PrintFlow_{clean_phone}_Sources.zip"
+    safe_header = build_safe_content_disposition(zip_filename, "attachment")
 
     return StreamingResponse(
         zip_buffer,
         media_type="application/zip",
         headers={
-            "Content-Disposition": f'attachment; filename="{zip_filename}"',
+            "Content-Disposition": safe_header,
             "Access-Control-Expose-Headers": "Content-Disposition"
         }
     )
@@ -447,10 +514,10 @@ async def download_master_pdf(session_id: str, shop_id: str = "default"):
     manifest = [{
         "normalized_path": str(Path(doc.normalized_path).resolve()),
         "print_mode": doc.print_mode.value
-    } for doc in session.documents if Path(doc.normalized_path).exists()]
+    } for doc in session.documents if not doc.is_encrypted and Path(doc.normalized_path).exists()]
 
     if not manifest:
-        raise HTTPException(status_code=400, detail="Files normalizing. Retry in a second.")
+        raise HTTPException(status_code=400, detail="Files normalizing or password-locked. Unlock protected files first.")
 
     try:
         pdf_bytes = parity_engine.generate_inspection_pdf_bytes(manifest)

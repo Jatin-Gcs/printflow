@@ -50,27 +50,45 @@ const activeSockets = new Map();
 const socketInitLocks = new Map();
 const latestQrPerShop = new Map();
 
+function formatMaskedPhone(digits) {
+  if (!digits || digits.length < 4) return null;
+  const last4 = digits.slice(-4);
+  if (digits.startsWith('91') && digits.length === 12) {
+    return `+91 XXXXX X${last4}`;
+  }
+  if (digits.length === 10) {
+    return `+91 XXXXX X${last4}`;
+  }
+  return `+${digits.slice(0, 2)} XXXXX X${last4}`;
+}
+
 function extractPhoneNumber(msg) {
   const key = msg.key || {};
-  const candidates = [key.participant, key.remoteJidAlt, key.remoteJid];
+  const candidates = [
+    key.senderPn,
+    key.participantPn,
+    key.remoteJidAlt,
+    key.participant,
+    key.remoteJid
+  ];
 
   for (const jid of candidates) {
-    if (!jid) continue;
+    if (!jid || typeof jid !== 'string') continue;
     const cleanJid = jidNormalizedUser(jid);
     if (cleanJid.includes('@s.whatsapp.net')) {
       const digits = cleanJid.split('@')[0].replace(/[^0-9]/g, '');
-      if (digits.startsWith('91') && digits.length === 12) {
-        return `+91 ${digits.slice(2, 7)} ${digits.slice(7)}`;
-      }
-      if (digits.length >= 10) {
-        return `+${digits}`;
-      }
+      const masked = formatMaskedPhone(digits);
+      if (masked) return masked;
     }
   }
 
-  if (msg.pushName) return msg.pushName;
-  const raw = (key.remoteJid || '').replace(/[^0-9]/g, '');
-  return `Customer ${raw.slice(-4)}`;
+  // Fallback for WhatsApp @lid privacy JIDs: extract trailing 4 digits
+  const raw = (key.remoteJidAlt || key.remoteJid || '').split('@')[0].replace(/[^0-9]/g, '');
+  if (raw.length >= 4) {
+    return `+91 XXXXX X${raw.slice(-4)}`;
+  }
+
+  return 'Customer XXXX';
 }
 
 function unwrapMediaMessage(rawMessage) {
@@ -207,7 +225,6 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
           if (isExplicitLogout) {
             console.log(`[GATEWAY:${shopId}] Device logged out (401). Wiping stale credentials...`);
             wipeAuthDirectory(shopId);
-            // Immediately start a clean socket to generate a new QR code
             setTimeout(() => getOrInitSocket(shopId, true), 500);
           } else {
             console.log(`[GATEWAY:${shopId}] Connection dropped. Re-initializing in 2s...`);
@@ -346,7 +363,6 @@ server.post('/api/gateway/logout', async (req, res) => {
     qr_image: null
   }).catch(() => {});
 
-  // Generate fresh QR immediately
   setTimeout(() => {
     getOrInitSocket(shopId, true).catch(() => {});
   }, 400);

@@ -142,7 +142,6 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
   if (activeSockets.has(shopId)) return activeSockets.get(shopId);
   if (socketInitLocks.has(shopId)) return socketInitLocks.get(shopId);
 
-  // Prevent memory exhaustion by evicting oldest unpaired socket if at capacity
   if (activeSockets.size >= MAX_ACTIVE_SOCKETS) {
     const oldestKey = activeSockets.keys().next().value;
     if (oldestKey && oldestKey !== shopId) {

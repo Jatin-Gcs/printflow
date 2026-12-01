@@ -8,9 +8,11 @@
     "start": "node gateway/index.mjs"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.8",
+    "@whiskeysockets/baileys": "^6.7.16",
     "axios": "^1.7.2",
-    "pino": "^10.4.0",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "pino": "^9.6.0",
     "qrcode": "^1.5.4",
     "qrcode-terminal": "^0.12.0"
   }

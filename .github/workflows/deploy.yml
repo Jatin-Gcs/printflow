@@ -14,7 +14,7 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Deploy via SSH to EC2
         uses: appleboy/ssh-action@v1.0.3
@@ -27,8 +27,9 @@ jobs:
             echo ">>> Navigating to project directory..."
             cd /home/ubuntu/printflow
 
-            echo ">>> Pulling latest changes from main..."
-            git pull origin main
+            echo ">>> Force-syncing latest changes from main..."
+            git fetch origin main
+            git reset --hard origin/main
 
             echo ">>> Updating Python dependencies if requirements changed..."
             cd /home/ubuntu/printflow/printflow-core

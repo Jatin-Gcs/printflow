@@ -10,7 +10,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, List, Any
+from typing import Dict, List, Any, Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, BackgroundTasks, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -41,6 +41,7 @@ gateway_states: Dict[str, Dict[str, Any]] = {}
 
 parity_engine = ParityQueueEngine()
 thread_pool = ThreadPoolExecutor(max_workers=4)
+main_event_loop: Optional[asyncio.AbstractEventLoop] = None
 
 auto_print_enabled: bool = False
 auto_print_target_printer: str = ""
@@ -55,6 +56,21 @@ class UnlockRequest(BaseModel):
 pricing_settings: Dict[str, PricingConfig] = {}
 
 GATEWAY_SIDECAR_URL = "http://127.0.0.1:3001"
+
+def broadcast_from_worker(event_name: str, payload: Any):
+    if main_event_loop and main_event_loop.is_running():
+        try:
+            asyncio.run_coroutine_threadsafe(
+                ws_manager.broadcast_event(event_name, payload),
+                main_event_loop
+            )
+            return
+        except Exception:
+            pass
+    try:
+        asyncio.run(ws_manager.broadcast_event(event_name, payload))
+    except Exception:
+        pass
 
 def build_safe_content_disposition(filename: str, disposition: str = "attachment") -> str:
     """
@@ -86,10 +102,7 @@ def on_session_purged_callback(session_id: str):
             phone_map = shop_phone_map.get(shop_id, {})
             if session.customer_phone in phone_map and phone_map[session.customer_phone] == session_id:
                 del phone_map[session.customer_phone]
-            try:
-                asyncio.run(ws_manager.broadcast_event(f"SESSION_PURGED:{shop_id}", {"session_id": session_id}))
-            except Exception:
-                pass
+            broadcast_from_worker(f"SESSION_PURGED:{shop_id}", {"session_id": session_id})
 
 cleaner_service = EphemeralStorageManager(
     base_directory=settings.BASE_STORAGE_DIR,
@@ -99,6 +112,8 @@ cleaner_service = EphemeralStorageManager(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global main_event_loop
+    main_event_loop = asyncio.get_running_loop()
     cleaner_service.start_retention_service()
     yield
     cleaner_service.scheduler.shutdown(wait=False)
@@ -160,10 +175,7 @@ def process_normalization_background(shop_id: str, session_id: str, payload: Inb
     session.status = SessionStatus.READY
     recalculate_session_sheets(session)
 
-    try:
-        asyncio.run(ws_manager.broadcast_event(f"SESSION_UPDATED:{shop_id}", session.model_dump()))
-    except Exception:
-        pass
+    broadcast_from_worker(f"SESSION_UPDATED:{shop_id}", session.model_dump())
 
 @app.websocket("/ws/operator")
 async def operator_websocket(websocket: WebSocket, shop_id: str = Query("default")):
@@ -187,23 +199,66 @@ async def operator_websocket(websocket: WebSocket, shop_id: str = Query("default
     except WebSocketDisconnect:
         ws_manager.disconnect(websocket)
 
+@app.get(f"{settings.API_V1_STR}/sessions")
+async def list_shop_sessions(shop_id: str = "default"):
+    """Returns full session snapshot for instant sync / wake-from-sleep recovery."""
+    sessions = shop_sessions.get(shop_id, {})
+    try:
+        health_res = requests.get(f"{GATEWAY_SIDECAR_URL}/api/gateway/health", params={"shop_id": shop_id}, timeout=2)
+        if health_res.ok:
+            h = health_res.json()
+            if not h.get("has_socket"):
+                requests.post(f"{GATEWAY_SIDECAR_URL}/api/gateway/init", json={"shop_id": shop_id, "force": False}, timeout=3)
+    except Exception:
+        pass
+    return {
+        "shop_id": shop_id,
+        "sessions": [s.model_dump() for s in sessions.values()],
+        "gateway_state": gateway_states.get(shop_id, {"status": "DISCONNECTED", "qr_image": None})
+    }
+
 @app.get(f"{settings.API_V1_STR}/gateway/status")
 async def get_gateway_status(shop_id: str = "default"):
-    current_state = gateway_states.get(shop_id)
-    if current_state and (current_state.get("qr_image") or current_state.get("status") == "CONNECTED"):
-        return current_state
+    # Verify actual live socket health with Node sidecar so sleeping sockets always wake up
+    try:
+        health_res = requests.get(f"{GATEWAY_SIDECAR_URL}/api/gateway/health", params={"shop_id": shop_id}, timeout=3)
+        if health_res.ok:
+            h = health_res.json()
+            if h.get("connected"):
+                gateway_states[shop_id] = {
+                    "status": "CONNECTED",
+                    "qr_image": None,
+                    "updated_at": time.time()
+                }
+                return gateway_states[shop_id]
+            if h.get("qr_image"):
+                gateway_states[shop_id] = {
+                    "status": "SCAN_REQUIRED",
+                    "qr_image": h.get("qr_image"),
+                    "updated_at": time.time()
+                }
+                return gateway_states[shop_id]
+    except Exception:
+        pass
 
     try:
         res = requests.post(
-            f"{GATEWAY_SIDECAR_URL}/api/gateway/init", 
-            json={"shop_id": shop_id, "force": False}, 
+            f"{GATEWAY_SIDECAR_URL}/api/gateway/init",
+            json={"shop_id": shop_id, "force": False},
             timeout=5
         )
         if res.ok:
             data = res.json()
+            if data.get("status") == "CONNECTED":
+                gateway_states[shop_id] = {
+                    "status": "CONNECTED",
+                    "qr_image": None,
+                    "updated_at": time.time()
+                }
+                return gateway_states[shop_id]
             if data.get("qr_image"):
                 gateway_states[shop_id] = {
-                    "status": data.get("status", "SCAN_REQUIRED"),
+                    "status": "SCAN_REQUIRED",
                     "qr_image": data.get("qr_image"),
                     "updated_at": time.time()
                 }
@@ -214,7 +269,7 @@ async def get_gateway_status(shop_id: str = "default"):
     for _ in range(4):
         await asyncio.sleep(0.5)
         st = gateway_states.get(shop_id)
-        if st and st.get("qr_image"):
+        if st and (st.get("qr_image") or st.get("status") == "CONNECTED"):
             return st
 
     return gateway_states.get(shop_id, {"status": "SCAN_REQUIRED", "qr_image": None})
@@ -261,7 +316,7 @@ async def logout_gateway(shop_id: str = Query("default")):
         requests.post(
             f"{GATEWAY_SIDECAR_URL}/api/gateway/logout",
             json={"shop_id": shop_id},
-            timeout=4
+            timeout=6
         )
     except Exception as e:
         print(f"[GATEWAY] Logout sidecar call notice: {e}")
@@ -473,7 +528,6 @@ async def download_session_zip(session_id: str, shop_id: str = "default"):
 
             if file_path and os.path.exists(file_path):
                 base_name = doc.original_filename or os.path.basename(file_path)
-                # Strip path traversal characters if any
                 base_name = os.path.basename(base_name) or f"file_{doc.id[:6]}"
                 arcname = base_name
 

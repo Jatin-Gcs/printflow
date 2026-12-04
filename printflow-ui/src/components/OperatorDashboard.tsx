@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   Printer,
   FileText,
@@ -64,7 +64,12 @@ interface OperatorDashboardProps {
 
 export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = 'default', onLogout }) => {
   const API_BASE = useMemo(() => {
-    return (import.meta as any).env?.VITE_API_URL || `http://${window.location.hostname}:8000`;
+    const envUrl = (import.meta as any).env?.VITE_API_URL;
+    if (envUrl && envUrl.trim().length > 0) return envUrl;
+    if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+      return 'http://127.0.0.1:8000';
+    }
+    return 'https://printflow-hub.duckdns.org';
   }, []);
 
   const WS_BASE = useMemo(() => {
@@ -113,12 +118,43 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
   const [isUnlocking, setIsUnlocking] = useState(false);
 
   const [isConnected, setIsConnected] = useState(false);
+  const [isSyncingQueue, setIsSyncingQueue] = useState(false);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
   const [isDownloadingZip, setIsDownloadingZip] = useState(false);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const profileMenuRef = useRef<HTMLDivElement>(null);
   const socketRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<any>(null);
+
+  // Instant HTTP snapshot sync + gateway wake check (used on Refresh button, tab wake-up, and reconnect)
+  const syncSessionsSnapshot = useCallback(async (manual = false) => {
+    if (manual) setIsSyncingQueue(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/v1/sessions?shop_id=${shopId}`);
+      if (res.ok) {
+        const data = await res.json();
+        const list: SessionState[] = data.sessions || [];
+        const map: Record<string, SessionState> = {};
+        list.forEach((s) => {
+          map[s.session_id] = s;
+        });
+        setSessions(map);
+        if (list.length > 0) {
+          setSelectedSessionId((curr) => (curr && map[curr] ? curr : list[0].session_id));
+        }
+        if (data.gateway_state?.status === 'LOGGED_OUT' && onLogout) {
+          onLogout();
+        }
+      }
+    } catch {
+      // Silent background retry
+    } finally {
+      if (manual) {
+        setTimeout(() => setIsSyncingQueue(false), 350);
+      }
+    }
+  }, [API_BASE, shopId, onLogout]);
 
   useEffect(() => {
     const handleOutsideClick = (e: MouseEvent) => {
@@ -142,71 +178,115 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
   }, [API_BASE, shopId]);
 
   useEffect(() => {
-    const wsUrl = `${WS_BASE}/ws/operator?shop_id=${shopId}`;
-    const ws = new WebSocket(wsUrl);
-    socketRef.current = ws;
+    let isUnmounted = false;
 
-    const pingTimer = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send('PING');
-      }
-    }, 25000);
-
-    ws.onopen = () => setIsConnected(true);
-    ws.onclose = () => setIsConnected(false);
-
-    ws.onmessage = (event) => {
-      if (typeof event.data !== 'string' || event.data === 'PONG' || !event.data.startsWith('{')) {
+    const connectSocket = () => {
+      if (isUnmounted) return;
+      if (socketRef.current && socketRef.current.readyState === WebSocket.OPEN) {
         return;
       }
 
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.event === 'INITIAL_SNAPSHOT') {
-          const map: Record<string, SessionState> = {};
-          msg.payload.forEach((s: SessionState) => {
-            map[s.session_id] = s;
-          });
-          setSessions(map);
-          if (msg.payload.length > 0 && !selectedSessionId) {
-            setSelectedSessionId(msg.payload[0].session_id);
-          }
-          if (msg.pricing) {
-            setPricing(msg.pricing);
-            setEditSimplex(msg.pricing.rate_simplex.toFixed(2));
-            setEditDuplex(msg.pricing.rate_duplex.toFixed(2));
-          }
-        } else if (msg.event === `SESSION_UPDATED:${shopId}`) {
-          const updated: SessionState = msg.payload;
-          setSessions((prev) => ({ ...prev, [updated.session_id]: updated }));
-          setSelectedSessionId((curr) => curr || updated.session_id);
-        } else if (msg.event === `SESSION_PURGED:${shopId}`) {
-          const purgedId = msg.payload.session_id;
-          setSessions((prev) => {
-            const next = { ...prev };
-            delete next[purgedId];
-            return next;
-          });
-          setSelectedSessionId((curr) => (curr === purgedId ? null : curr));
-        } else if (msg.event === `PRICING_UPDATED:${shopId}`) {
-          setPricing(msg.payload);
-          setEditSimplex(msg.payload.rate_simplex.toFixed(2));
-          setEditDuplex(msg.payload.rate_duplex.toFixed(2));
-        } else if (msg.event === `GATEWAY_STATUS_UPDATED:${shopId}`) {
-          if (msg.payload.status === 'LOGGED_OUT' || msg.payload.status === 'SCAN_REQUIRED') {
-            if (onLogout) onLogout();
-          }
+      const wsUrl = `${WS_BASE}/ws/operator?shop_id=${shopId}`;
+      const ws = new WebSocket(wsUrl);
+      socketRef.current = ws;
+
+      const pingTimer = setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send('PING');
         }
-      } catch {
-        // Ignore malformed non-application socket frames
+      }, 25000);
+
+      ws.onopen = () => {
+        setIsConnected(true);
+        syncSessionsSnapshot(false);
+      };
+
+      ws.onclose = () => {
+        clearInterval(pingTimer);
+        setIsConnected(false);
+        if (!isUnmounted) {
+          reconnectTimerRef.current = setTimeout(connectSocket, 2000);
+        }
+      };
+
+      ws.onmessage = (event) => {
+        if (typeof event.data !== 'string' || event.data === 'PONG' || !event.data.startsWith('{')) {
+          return;
+        }
+
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.event === 'INITIAL_SNAPSHOT') {
+            const map: Record<string, SessionState> = {};
+            msg.payload.forEach((s: SessionState) => {
+              map[s.session_id] = s;
+            });
+            setSessions(map);
+            if (msg.payload.length > 0) {
+              setSelectedSessionId((curr) => (curr && map[curr] ? curr : msg.payload[0].session_id));
+            }
+            if (msg.pricing) {
+              setPricing(msg.pricing);
+              setEditSimplex(msg.pricing.rate_simplex.toFixed(2));
+              setEditDuplex(msg.pricing.rate_duplex.toFixed(2));
+            }
+          } else if (msg.event === `SESSION_UPDATED:${shopId}`) {
+            const updated: SessionState = msg.payload;
+            setSessions((prev) => ({ ...prev, [updated.session_id]: updated }));
+            setSelectedSessionId((curr) => curr || updated.session_id);
+          } else if (msg.event === `SESSION_PURGED:${shopId}`) {
+            const purgedId = msg.payload.session_id;
+            setSessions((prev) => {
+              const next = { ...prev };
+              delete next[purgedId];
+              return next;
+            });
+            setSelectedSessionId((curr) => (curr === purgedId ? null : curr));
+          } else if (msg.event === `PRICING_UPDATED:${shopId}`) {
+            setPricing(msg.payload);
+            setEditSimplex(msg.payload.rate_simplex.toFixed(2));
+            setEditDuplex(msg.payload.rate_duplex.toFixed(2));
+          } else if (msg.event === `GATEWAY_STATUS_UPDATED:${shopId}`) {
+            if (msg.payload.status === 'LOGGED_OUT') {
+              if (onLogout) onLogout();
+            }
+          }
+        } catch {
+          // Ignore malformed non-application socket frames
+        }
+      };
+    };
+
+    connectSocket();
+
+    // Auto-resync immediately when PC wakes from sleep or tab returns to focus
+    const handleWakeOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        syncSessionsSnapshot(false);
+        if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) {
+          connectSocket();
+        }
       }
     };
 
+    document.addEventListener('visibilitychange', handleWakeOrFocus);
+    window.addEventListener('focus', handleWakeOrFocus);
+    window.addEventListener('online', handleWakeOrFocus);
+
+    const periodicSync = setInterval(() => {
+      syncSessionsSnapshot(false);
+    }, 15000);
+
     return () => {
-      clearInterval(pingTimer);
-      ws.close();
+      isUnmounted = true;
+      clearTimeout(reconnectTimerRef.current);
+      clearInterval(periodicSync);
+      document.removeEventListener('visibilitychange', handleWakeOrFocus);
+      window.removeEventListener('focus', handleWakeOrFocus);
+      window.removeEventListener('online', handleWakeOrFocus);
+      socketRef.current?.close();
     };
-  }, [WS_BASE, selectedSessionId, shopId, onLogout]);
+  }, [WS_BASE, shopId, onLogout, syncSessionsSnapshot]);
 
   const executeLogoutWhatsApp = async () => {
     setShowLogoutConfirm(false);
@@ -518,6 +598,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
         isEncrypted: false
       });
       setPdfPassword('');
+      syncSessionsSnapshot(false);
     } catch (err: any) {
       setUnlockError(err.message || 'Incorrect password.');
     } finally {
@@ -703,7 +784,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
               <div className="flex items-center gap-2 text-xs mt-0.5">
                 <span className={`w-2 h-2 rounded-full ${isConnected ? 'bg-emerald-500 animate-pulse' : 'bg-rose-500'}`} />
                 <span className={isDark ? 'text-slate-300' : 'text-slate-600 font-medium'}>
-                  {isConnected ? 'WhatsApp Sync Active' : 'Disconnected'}
+                  {isConnected ? 'WhatsApp Sync Active' : 'Reconnecting...'}
                 </span>
               </div>
             </div>
@@ -716,6 +797,8 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
             isDark ? 'text-slate-400' : 'text-slate-500'
           }`} />
           <input
+            id="queue-search-input"
+            name="queueSearch"
             ref={searchInputRef}
             type="text"
             placeholder="Search phone or token... (Press /)"
@@ -738,6 +821,20 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
 
         {/* Header Right */}
         <div className="flex items-center gap-3 text-xs font-medium">
+          <button
+            onClick={() => syncSessionsSnapshot(true)}
+            disabled={isSyncingQueue}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border transition font-semibold ${
+              isDark 
+                ? 'border-slate-800 bg-slate-900 text-slate-200 hover:bg-slate-800' 
+                : 'border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200'
+            }`}
+            title="Force refresh incoming WhatsApp files"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-indigo-500 ${isSyncingQueue ? 'animate-spin' : ''}`} />
+            <span>{isSyncingQueue ? 'Syncing...' : 'Refresh'}</span>
+          </button>
+
           <button
             onClick={toggleTheme}
             className={`p-2 rounded-xl border transition flex items-center justify-center ${
@@ -1229,7 +1326,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
 
             <h3 className="text-base font-bold mb-1">Disconnect Counter WhatsApp?</h3>
             <p className={`text-xs leading-relaxed mb-6 ${isDark ? 'text-slate-400' : 'text-slate-500'}`}>
-              This will unlink the active phone from workspace <strong className="font-mono">{shopId}</strong> and generate a fresh pairing QR code.
+              This will unlink the active phone from workspace <strong className="font-mono">{shopId}</strong>, log out from WhatsApp Linked Devices, and generate a fresh pairing QR code.
             </p>
 
             <div className="flex items-center justify-end gap-3">
@@ -1314,6 +1411,8 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
 
                 <div className="flex items-center gap-2">
                   <input
+                    id="pdf-unlock-password"
+                    name="pdfUnlockPassword"
                     type="text"
                     autoFocus
                     placeholder="Enter PDF password..."
@@ -1379,10 +1478,12 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
 
             <div className="space-y-4 text-xs">
               <div>
-                <label className={`block font-semibold mb-1 ${isDark ? 'text-slate-200' : 'text-slate-700'}`}>
+                <label htmlFor="rate-simplex" className={`block font-semibold mb-1 ${isDark ? 'text-slate-200' : 'text-slate-700'}`}>
                   Single-Sided Rate (₹ per sheet):
                 </label>
                 <input
+                  id="rate-simplex"
+                  name="rateSimplex"
                   type="number"
                   step="0.5"
                   value={editSimplex}
@@ -1396,10 +1497,12 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
               </div>
 
               <div>
-                <label className={`block font-semibold mb-1 ${isDark ? 'text-slate-200' : 'text-slate-700'}`}>
+                <label htmlFor="rate-duplex" className={`block font-semibold mb-1 ${isDark ? 'text-slate-200' : 'text-slate-700'}`}>
                   Double-Sided Rate (₹ per physical sheet):
                 </label>
                 <input
+                  id="rate-duplex"
+                  name="rateDuplex"
                   type="number"
                   step="0.5"
                   value={editDuplex}

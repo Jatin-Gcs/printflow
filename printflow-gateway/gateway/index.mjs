@@ -38,6 +38,7 @@ const ALLOWED_EXTENSIONS = new Set([
 ]);
 
 const activeSockets = new Map();
+const connectedShops = new Set();
 const socketInitLocks = new Map();
 const latestQrPerShop = new Map();
 const reconnectAttempts = new Map();
@@ -104,6 +105,11 @@ function unwrapMediaMessage(rawMessage) {
   return { type: null, media: null, rootMsg: null };
 }
 
+function hasSavedCredentials(shopId) {
+  const credsPath = path.join(AUTH_BASE_DIR, shopId, 'creds.json');
+  return fs.existsSync(credsPath);
+}
+
 function wipeAuthDirectory(shopId) {
   const shopAuthFolder = path.join(AUTH_BASE_DIR, shopId);
   if (fs.existsSync(shopAuthFolder)) {
@@ -118,6 +124,7 @@ function wipeAuthDirectory(shopId) {
 async function destroySocket(shopId) {
   const sock = activeSockets.get(shopId);
   activeSockets.delete(shopId);
+  connectedShops.delete(shopId);
   socketInitLocks.delete(shopId);
   latestQrPerShop.delete(shopId);
   reconnectAttempts.delete(shopId);
@@ -142,11 +149,14 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
   if (activeSockets.has(shopId)) return activeSockets.get(shopId);
   if (socketInitLocks.has(shopId)) return socketInitLocks.get(shopId);
 
+  // Evict only unpaired sockets so active paired shops never drop
   if (activeSockets.size >= MAX_ACTIVE_SOCKETS) {
-    const oldestKey = activeSockets.keys().next().value;
-    if (oldestKey && oldestKey !== shopId) {
-      console.log(`[GATEWAY] Evicting oldest socket ${oldestKey} to stay within memory limit.`);
-      await destroySocket(oldestKey);
+    for (const key of activeSockets.keys()) {
+      if (key !== shopId && !connectedShops.has(key)) {
+        console.log(`[GATEWAY] Evicting unpaired socket ${key} to stay within memory limit.`);
+        await destroySocket(key);
+        break;
+      }
     }
   }
 
@@ -165,6 +175,7 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
         auth: state,
         printQRInTerminal: false,
         syncFullHistory: false,
+        markOnlineOnConnect: true,
         logger: pino({ level: 'fatal' }),
         browser: ['PrintFlow Counter', 'Chrome', '122.0.0'],
         keepAliveIntervalMs: 25000,
@@ -182,6 +193,7 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
 
         if (qr) {
           reconnectAttempts.set(shopId, 0);
+          connectedShops.delete(shopId);
           try {
             const qrDataUrl = await QRCode.toDataURL(qr, {
               margin: 1,
@@ -204,10 +216,12 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
           const statusCode = lastDisconnect?.error?.output?.statusCode;
           const isExplicitLogout = statusCode === DisconnectReason.loggedOut;
           const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+          const isPairedSession = hasSavedCredentials(shopId);
           const attempts = (reconnectAttempts.get(shopId) || 0) + 1;
           reconnectAttempts.set(shopId, attempts);
 
           activeSockets.delete(shopId);
+          connectedShops.delete(shopId);
           latestQrPerShop.delete(shopId);
 
           axios.post(FASTAPI_QR_ENDPOINT, {
@@ -219,16 +233,17 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
           if (isExplicitLogout) {
             console.log(`[GATEWAY:${shopId}] Logged out (401). Wiping credentials.`);
             wipeAuthDirectory(shopId);
-          } else if (isRestartRequired || attempts <= 3) {
-            const delay = Math.min(2000 * attempts, 6000);
-            console.log(`[GATEWAY:${shopId}] Closed (code=${statusCode}). Retry ${attempts}/3 in ${delay}ms...`);
+          } else if (isRestartRequired || isPairedSession || attempts <= 3) {
+            const delay = Math.min(2000 * attempts, 15000);
+            console.log(`[GATEWAY:${shopId}] Closed (code=${statusCode}, paired=${isPairedSession}). Retry ${attempts} in ${delay}ms...`);
             setTimeout(() => getOrInitSocket(shopId, false), delay);
           } else {
-            console.warn(`[GATEWAY:${shopId}] Stopped retries after 3 failures (code=${statusCode}) to protect heap.`);
+            console.warn(`[GATEWAY:${shopId}] Stopped retries for unpaired session (code=${statusCode}) to protect heap.`);
           }
         } else if (connection === 'open') {
           console.log(`[GATEWAY:${shopId}] Connected to WhatsApp Web.`);
           reconnectAttempts.set(shopId, 0);
+          connectedShops.add(shopId);
           latestQrPerShop.delete(shopId);
           axios.post(FASTAPI_QR_ENDPOINT, {
             shop_id: shopId,
@@ -245,8 +260,9 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
           const senderJid = msg.key?.remoteJid || '';
           if (senderJid === 'status@broadcast' || senderJid.includes('broadcast') || senderJid.endsWith('@g.us')) continue;
 
+          // Allow up to 2 hours (7200s) for offline catch-up messages
           const msgTimestamp = Number(msg.messageTimestamp || 0);
-          if (msgTimestamp > 0 && Math.floor(Date.now() / 1000) - msgTimestamp > 300) continue;
+          if (msgTimestamp > 0 && Math.floor(Date.now() / 1000) - msgTimestamp > 7200) continue;
 
           const { type: mediaType, media, rootMsg } = unwrapMediaMessage(msg.message);
           if (!mediaType || !media || !media.mediaKey) continue;
@@ -307,14 +323,28 @@ const server = express();
 server.use(cors());
 server.use(express.json());
 
+server.get('/api/gateway/health', (req, res) => {
+  const shopId = String(req.query.shop_id || 'default');
+  const isConnected = connectedShops.has(shopId);
+  const cachedQr = latestQrPerShop.get(shopId) || null;
+  res.json({
+    shop_id: shopId,
+    connected: isConnected,
+    has_socket: activeSockets.has(shopId),
+    status: isConnected ? 'CONNECTED' : (cachedQr ? 'SCAN_REQUIRED' : 'DISCONNECTED'),
+    qr_image: cachedQr
+  });
+});
+
 server.post('/api/gateway/init', async (req, res) => {
   const shopId = req.body.shop_id || 'default';
   const force = Boolean(req.body.force);
   try {
     await getOrInitSocket(shopId, force);
+    const isConnected = connectedShops.has(shopId);
     const cachedQr = latestQrPerShop.get(shopId) || null;
     res.json({
-      status: cachedQr ? 'SCAN_REQUIRED' : 'INITIALIZING',
+      status: isConnected ? 'CONNECTED' : (cachedQr ? 'SCAN_REQUIRED' : 'INITIALIZING'),
       shop_id: shopId,
       qr_image: cachedQr
     });
@@ -325,16 +355,48 @@ server.post('/api/gateway/init', async (req, res) => {
 
 server.post('/api/gateway/logout', async (req, res) => {
   const shopId = req.body.shop_id || 'default';
+  const sock = activeSockets.get(shopId);
+
+  if (sock) {
+    try {
+      // Explicitly notify WhatsApp servers to unlink this Linked Device on the phone
+      await Promise.race([
+        sock.logout(),
+        new Promise((resolve) => setTimeout(resolve, 4000))
+      ]);
+      console.log(`[GATEWAY:${shopId}] Unlinked device from WhatsApp servers.`);
+    } catch (err) {
+      console.warn(`[GATEWAY:${shopId}] sock.logout notice:`, err.message);
+    }
+  }
+
   await destroySocket(shopId);
   wipeAuthDirectory(shopId);
+
   await axios.post(FASTAPI_QR_ENDPOINT, {
     shop_id: shopId,
     status: 'LOGGED_OUT',
     qr_image: null
   }).catch(() => {});
+
   return res.json({ status: 'LOGGED_OUT', shop_id: shopId });
 });
 
+// Auto-restore all previously paired shop sessions on startup/restart
+function restoreExistingSessions() {
+  if (!fs.existsSync(AUTH_BASE_DIR)) return;
+  const entries = fs.readdirSync(AUTH_BASE_DIR, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isDirectory() && hasSavedCredentials(entry.name)) {
+      console.log(`[GATEWAY-BOOT] Restoring paired session for ${entry.name}...`);
+      getOrInitSocket(entry.name, false).catch((err) => {
+        console.error(`[GATEWAY-BOOT] Failed restoring ${entry.name}:`, err.message);
+      });
+    }
+  }
+}
+
 server.listen(GATEWAY_PORT, () => {
   console.log(`[GATEWAY-SERVER] Listening on internal port ${GATEWAY_PORT}`);
+  restoreExistingSessions();
 });

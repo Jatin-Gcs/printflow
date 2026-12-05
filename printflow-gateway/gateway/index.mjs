@@ -20,7 +20,6 @@ const FASTAPI_ENDPOINT = process.env.API_ENDPOINT || 'http://127.0.0.1:8000/api/
 const FASTAPI_QR_ENDPOINT = process.env.QR_ENDPOINT || 'http://127.0.0.1:8000/api/v1/gateway/qr-state';
 const AUTH_BASE_DIR = path.resolve('auth_info_baileys');
 const GATEWAY_PORT = process.env.GATEWAY_PORT || 3001;
-const MAX_ACTIVE_SOCKETS = 10;
 
 const ALLOWED_MIME_TYPES = new Set([
   'application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'image/bmp', 'image/tiff',
@@ -59,7 +58,7 @@ async function getWaVersion() {
   try {
     if (typeof fetchLatestWaWebVersion === 'function') {
       const res = await fetchLatestWaWebVersion({});
-      if (res?.isLatest && Array.isArray(res.version)) {
+      if (Array.isArray(res?.version) && res.version.length === 3) {
         cachedWaVersion = res.version;
         cachedWaVersionAt = now;
         console.log(`[GATEWAY] Synced live WhatsApp Web version: ${res.version.join('.')}`);
@@ -70,7 +69,7 @@ async function getWaVersion() {
 
   try {
     const res = await fetchLatestBaileysVersion();
-    if (Array.isArray(res?.version)) {
+    if (Array.isArray(res?.version) && res.version.length === 3) {
       cachedWaVersion = res.version;
       cachedWaVersionAt = now;
       console.log(`[GATEWAY] Using Baileys version: ${res.version.join('.')}`);
@@ -78,7 +77,7 @@ async function getWaVersion() {
     }
   } catch (_) {}
 
-  return cachedWaVersion;
+  return cachedWaVersion || [2, 3000, 1027934701];
 }
 
 function formatMaskedPhone(digits) {
@@ -139,7 +138,14 @@ function isAlreadyProcessed(shopId, msgId) {
 }
 
 function hasSavedCredentials(shopId) {
-  return fs.existsSync(path.join(AUTH_BASE_DIR, shopId, 'creds.json'));
+  const credsPath = path.join(AUTH_BASE_DIR, shopId, 'creds.json');
+  if (!fs.existsSync(credsPath)) return false;
+  try {
+    const raw = JSON.parse(fs.readFileSync(credsPath, 'utf-8'));
+    return Boolean(raw?.registered || raw?.me?.id);
+  } catch (_) {
+    return false;
+  }
 }
 
 function wipeAuthDirectory(shopId) {
@@ -283,7 +289,7 @@ async function processInboundMessage(sock, shopId, msg) {
 }
 
 async function getOrInitSocket(shopId = 'default', forceReinit = false) {
-  if (forceReinit) {
+  if (forceReinit || (!connectedShops.has(shopId) && !hasSavedCredentials(shopId))) {
     await destroySocket(shopId);
     wipeAuthDirectory(shopId);
     await new Promise((r) => setTimeout(r, 200));
@@ -292,12 +298,10 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
   if (activeSockets.has(shopId)) return activeSockets.get(shopId);
   if (socketInitLocks.has(shopId)) return socketInitLocks.get(shopId);
 
-  if (activeSockets.size >= MAX_ACTIVE_SOCKETS) {
-    for (const key of activeSockets.keys()) {
-      if (key !== shopId && !connectedShops.has(key)) {
-        await destroySocket(key);
-        break;
-      }
+  // Evict any lingering unpaired sockets so new QR generation is never blocked
+  for (const key of Array.from(activeSockets.keys())) {
+    if (key !== shopId && !connectedShops.has(key)) {
+      await destroySocket(key);
     }
   }
 
@@ -312,14 +316,14 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
       const { state, saveCreds } = await useMultiFileAuthState(shopAuthFolder);
 
       const sock = makeWASocket({
-        ...(version ? { version } : {}),
+        version,
         auth: state,
         printQRInTerminal: false,
         syncFullHistory: false,
         markOnlineOnConnect: true,
         emitOwnEvents: false,
-        logger: pino({ level: 'fatal' }),
-        browser: Browsers.macOS('Chrome'),
+        logger: pino({ level: 'error' }),
+        browser: Browsers.ubuntu('Chrome'),
         keepAliveIntervalMs: 15000,
         defaultQueryTimeoutMs: 25000,
         connectTimeoutMs: 30000,
@@ -520,11 +524,15 @@ function restoreExistingSessions() {
   if (!fs.existsSync(AUTH_BASE_DIR)) return;
   const entries = fs.readdirSync(AUTH_BASE_DIR, { withFileTypes: true });
   for (const entry of entries) {
-    if (entry.isDirectory() && hasSavedCredentials(entry.name)) {
-      console.log(`[GATEWAY-BOOT] Restoring paired session for ${entry.name}...`);
-      getOrInitSocket(entry.name, false).catch((err) => {
-        console.error(`[GATEWAY-BOOT] Failed restoring ${entry.name}:`, err.message);
-      });
+    if (entry.isDirectory()) {
+      if (hasSavedCredentials(entry.name)) {
+        console.log(`[GATEWAY-BOOT] Restoring paired session for ${entry.name}...`);
+        getOrInitSocket(entry.name, false).catch((err) => {
+          console.error(`[GATEWAY-BOOT] Failed restoring ${entry.name}:`, err.message);
+        });
+      } else {
+        wipeAuthDirectory(entry.name);
+      }
     }
   }
 }

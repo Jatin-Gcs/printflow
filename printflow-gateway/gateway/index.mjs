@@ -43,6 +43,7 @@ const socketInitLocks = new Map();
 const latestQrPerShop = new Map();
 const reconnectAttempts = new Map();
 const processedMessageIds = new Map();
+const pendingMediaMessages = new Map(); // `${shopId}:${msgId}` -> cached msg stub awaiting mediaKey
 const lastSignalHealAt = new Map();
 
 let cachedWaVersion = null;
@@ -172,20 +173,35 @@ async function destroySocket(shopId) {
   }
 }
 
-async function healSignalSession(shopId, reason = 'Signal decryption failure') {
+async function healSignalSession(shopId, reason = 'Bad MAC decryption failure') {
   if (!hasSavedCredentials(shopId)) return;
   const now = Date.now();
   const lastHeal = lastSignalHealAt.get(shopId) || 0;
-  if (now - lastHeal < 12000) return; // 12s cooldown
+  if (now - lastHeal < 30000) return; // 30s cooldown
   lastSignalHealAt.set(shopId, now);
 
   const removed = purgeCorruptSignalSessions(shopId);
   console.warn(`[GATEWAY-HEAL:${shopId}] ${reason}. Purged ${removed} Signal session(s) & soft-reconnecting...`);
   await destroySocket(shopId);
-  setTimeout(() => getOrInitSocket(shopId, false), 600);
+  setTimeout(() => getOrInitSocket(shopId, false), 800);
 }
 
-// Custom Pino stream per shop: catches inbound (fromMe === false) SessionError / Bad MAC immediately & suppresses noisy self-sync logs
+// Proactively ensure PreKeys are uploaded cleanly after socket connects so senders never wait 60s on a 408 timeout
+async function ensurePreKeysUploaded(sock, shopId, attempt = 1) {
+  if (!sock || !connectedShops.has(shopId)) return;
+  try {
+    if (typeof sock.uploadPreKeysToServerIfRequired === 'function') {
+      await sock.uploadPreKeysToServerIfRequired();
+    }
+  } catch (err) {
+    if (attempt < 3 && connectedShops.has(shopId)) {
+      console.warn(`[GATEWAY:${shopId}] PreKey sync retry ${attempt}/3 (${err.message})...`);
+      setTimeout(() => ensurePreKeysUploaded(sock, shopId, attempt + 1), 2500 * attempt);
+    }
+  }
+}
+
+// Custom Pino stream per shop: ONLY trigger self-heal on genuine "Bad MAC" corruption (NEVER normal "No session" first-contact handshakes)
 function createShopBaileysLogger(shopId) {
   return pino(
     { level: 'error' },
@@ -194,17 +210,10 @@ function createShopBaileysLogger(shopId) {
         try {
           const entry = JSON.parse(chunk);
           const isIncoming = entry?.key && entry.key.fromMe === false;
-          const errType = entry?.err?.type || '';
           const errMsg = entry?.err?.message || entry?.msg || '';
 
-          if (
-            isIncoming &&
-            (errType === 'SessionError' ||
-              errMsg.includes('Bad MAC') ||
-              errMsg.includes('No session') ||
-              errMsg.includes('Failed to decrypt'))
-          ) {
-            healSignalSession(shopId, `Inbound ${errType || 'decrypt error'}: ${errMsg}`).catch(() => {});
+          if (isIncoming && errMsg.includes('Bad MAC')) {
+            healSignalSession(shopId, `Inbound Bad MAC: ${errMsg}`).catch(() => {});
           }
         } catch (_) {}
       }
@@ -212,7 +221,7 @@ function createShopBaileysLogger(shopId) {
   );
 }
 
-async function downloadWithRetry(sock, msg, rootMsg, shopId, retries = 2) {
+async function downloadWithRetry(sock, msg, rootMsg, shopId, retries = 3) {
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       const buffer = await downloadMediaMessage(
@@ -237,8 +246,21 @@ async function downloadWithRetry(sock, msg, rootMsg, shopId, retries = 2) {
   return null;
 }
 
-async function processInboundMessage(sock, shopId, msg) {
-  if (!msg || !msg.message || msg.key?.fromMe) return;
+async function processInboundMessage(sock, shopId, rawMsg) {
+  if (!rawMsg || !rawMsg.key || rawMsg.key.fromMe) return;
+
+  const cacheKey = `${shopId}:${rawMsg.key.id}`;
+  const cachedStub = pendingMediaMessages.get(cacheKey);
+  const msg = cachedStub
+    ? {
+        ...cachedStub,
+        ...rawMsg,
+        key: { ...cachedStub.key, ...rawMsg.key },
+        message: rawMsg.message || cachedStub.message
+      }
+    : rawMsg;
+
+  if (!msg.message) return;
 
   const senderJid = msg.key?.remoteJid || '';
   if (senderJid === 'status@broadcast' || senderJid.includes('broadcast') || senderJid.endsWith('@g.us')) {
@@ -253,10 +275,28 @@ async function processInboundMessage(sock, shopId, msg) {
   const { type: mediaType, media, rootMsg } = unwrapMediaMessage(msg.message);
   if (!mediaType || !media) return;
 
+  // If mediaKey isn't hydrated yet, cache the stub and actively request reupload after 2.5s instead of waiting 60s
   if (!media.mediaKey) {
-    console.log(`[GATEWAY:${shopId}] Deferring ${msg.key?.id} (mediaKey not hydrated yet).`);
+    if (!pendingMediaMessages.has(cacheKey)) {
+      pendingMediaMessages.set(cacheKey, msg);
+      setTimeout(() => pendingMediaMessages.delete(cacheKey), 5 * 60 * 1000);
+      console.log(`[GATEWAY:${shopId}] Deferring ${msg.key.id} (awaiting mediaKey hydration)...`);
+
+      setTimeout(async () => {
+        if (pendingMediaMessages.has(cacheKey) && typeof sock.updateMediaMessage === 'function') {
+          try {
+            const hydrated = await sock.updateMediaMessage(msg);
+            if (hydrated?.message) {
+              await processInboundMessage(sock, shopId, hydrated);
+            }
+          } catch (_) {}
+        }
+      }, 2500);
+    }
     return;
   }
+
+  pendingMediaMessages.delete(cacheKey);
 
   const rawMime = (media.mimetype || '').split(';')[0].toLowerCase();
   const detectedMime = rawMime || (mediaType === 'imageMessage' ? 'image/jpeg' : 'application/pdf');
@@ -272,7 +312,7 @@ async function processInboundMessage(sock, shopId, msg) {
   console.log(`[GATEWAY:${shopId}] Downloading ${mediaType} (${detectedMime}) from ${customerPhone} [id=${msg.key?.id}]...`);
 
   try {
-    const buffer = await downloadWithRetry(sock, msg, rootMsg, shopId, 2);
+    const buffer = await downloadWithRetry(sock, msg, rootMsg, shopId, 3);
     if (!buffer || buffer.length === 0) return;
 
     const originalFilename = mediaType === 'imageMessage'
@@ -340,11 +380,12 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
         printQRInTerminal: false,
         syncFullHistory: false,
         markOnlineOnConnect: true,
+        emitOwnEvents: false,
         logger: createShopBaileysLogger(shopId),
         browser: ['PrintFlow Counter', 'Chrome', '122.0.0'],
         keepAliveIntervalMs: 15000,
-        defaultQueryTimeoutMs: 60000,
-        connectTimeoutMs: 60000,
+        defaultQueryTimeoutMs: 20000,
+        connectTimeoutMs: 30000,
         retryRequestDelayMs: 500
       });
 
@@ -413,10 +454,12 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
             status: 'CONNECTED',
             qr_image: null
           }).catch(() => {});
+
+          setTimeout(() => ensurePreKeysUploaded(sock, shopId, 1), 2000);
         }
       });
 
-      sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      sock.ev.on('messages.upsert', async ({ messages }) => {
         for (const msg of messages || []) {
           await processInboundMessage(sock, shopId, msg);
         }

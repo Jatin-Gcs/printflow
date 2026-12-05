@@ -200,7 +200,7 @@ async def operator_websocket(websocket: WebSocket, shop_id: str = Query("default
         ws_manager.disconnect(websocket)
 
 @app.get(f"{settings.API_V1_STR}/sessions")
-async def list_shop_sessions(shop_id: str = "default"):
+async def list_shop_sessions(shop_id: str = "default", force_wake: bool = False):
     """Returns full session snapshot for instant sync / wake-from-sleep recovery."""
     sessions = shop_sessions.get(shop_id, {})
     try:
@@ -209,6 +209,8 @@ async def list_shop_sessions(shop_id: str = "default"):
             h = health_res.json()
             if not h.get("has_socket"):
                 requests.post(f"{GATEWAY_SIDECAR_URL}/api/gateway/init", json={"shop_id": shop_id, "force": False}, timeout=3)
+            elif force_wake:
+                requests.post(f"{GATEWAY_SIDECAR_URL}/api/gateway/soft-reconnect", json={"shop_id": shop_id}, timeout=3)
     except Exception:
         pass
     return {

@@ -42,6 +42,8 @@ const connectedShops = new Set();
 const socketInitLocks = new Map();
 const latestQrPerShop = new Map();
 const reconnectAttempts = new Map();
+const processedMessageIds = new Map();
+const lastSignalHealAt = new Map();
 
 let cachedWaVersion = null;
 let cachedWaVersionAt = 0;
@@ -92,17 +94,32 @@ function unwrapMediaMessage(rawMessage) {
   let m = rawMessage;
   while (
     m.ephemeralMessage || m.viewOnceMessage || m.viewOnceMessageV2 ||
-    m.viewOnceMessageV2Extension || m.documentWithCaptionMessage
+    m.viewOnceMessageV2Extension || m.documentWithCaptionMessage ||
+    m.editedMessage
   ) {
     m = (
       m.ephemeralMessage?.message || m.viewOnceMessage?.message ||
       m.viewOnceMessageV2?.message || m.viewOnceMessageV2Extension?.message ||
-      m.documentWithCaptionMessage?.message || m
+      m.documentWithCaptionMessage?.message || m.editedMessage?.message || m
     );
   }
   if (m.documentMessage) return { type: 'documentMessage', media: m.documentMessage, rootMsg: m };
   if (m.imageMessage) return { type: 'imageMessage', media: m.imageMessage, rootMsg: m };
   return { type: null, media: null, rootMsg: null };
+}
+
+function isAlreadyProcessed(shopId, msgId) {
+  if (!msgId) return false;
+  const key = `${shopId}:${msgId}`;
+  const now = Date.now();
+  if (processedMessageIds.size > 500) {
+    for (const [k, ts] of processedMessageIds.entries()) {
+      if (now - ts > 30 * 60 * 1000) processedMessageIds.delete(k);
+    }
+  }
+  if (processedMessageIds.has(key)) return true;
+  processedMessageIds.set(key, now);
+  return false;
 }
 
 function hasSavedCredentials(shopId) {
@@ -121,6 +138,22 @@ function wipeAuthDirectory(shopId) {
   }
 }
 
+// Deletes ONLY corrupted Signal session-*.json files while preserving creds.json (keeps WhatsApp paired)
+function purgeCorruptSignalSessions(shopId) {
+  const shopAuthFolder = path.join(AUTH_BASE_DIR, shopId);
+  if (!fs.existsSync(shopAuthFolder)) return 0;
+  let removed = 0;
+  for (const file of fs.readdirSync(shopAuthFolder)) {
+    if (file.startsWith('session-') && file.endsWith('.json')) {
+      try {
+        fs.unlinkSync(path.join(shopAuthFolder, file));
+        removed++;
+      } catch (_) {}
+    }
+  }
+  return removed;
+}
+
 async function destroySocket(shopId) {
   const sock = activeSockets.get(shopId);
   activeSockets.delete(shopId);
@@ -134,8 +167,126 @@ async function destroySocket(shopId) {
       sock.ev.removeAllListeners('connection.update');
       sock.ev.removeAllListeners('creds.update');
       sock.ev.removeAllListeners('messages.upsert');
+      sock.ev.removeAllListeners('messages.update');
       sock.end(undefined);
     } catch (_) {}
+  }
+}
+
+async function healSignalSession(shopId) {
+  if (!hasSavedCredentials(shopId)) return;
+  const now = Date.now();
+  const lastHeal = lastSignalHealAt.get(shopId) || 0;
+  if (now - lastHeal < 15000) return; // Cooldown 15s to prevent thrashing
+  lastSignalHealAt.set(shopId, now);
+
+  const removed = purgeCorruptSignalSessions(shopId);
+  console.warn(`[GATEWAY-HEAL:${shopId}] Bad MAC detected! Purged ${removed} stale Signal session file(s) & soft-reconnecting...`);
+  await destroySocket(shopId);
+  setTimeout(() => getOrInitSocket(shopId, false), 800);
+}
+
+// Intercept libsignal console errors ("Bad MAC" / "Failed to decrypt message") to trigger self-healing
+const origConsoleError = console.error.bind(console);
+console.error = (...args) => {
+  origConsoleError(...args);
+  const text = args.map((a) => (a instanceof Error ? a.stack || a.message : String(a))).join(' ');
+  if (text.includes('Bad MAC') || text.includes('Failed to decrypt message with any known session')) {
+    for (const shopId of Array.from(connectedShops)) {
+      healSignalSession(shopId).catch(() => {});
+    }
+  }
+};
+
+async function downloadWithRetry(sock, msg, rootMsg, shopId, retries = 2) {
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      const buffer = await downloadMediaMessage(
+        { ...msg, message: rootMsg },
+        'buffer',
+        {},
+        {
+          logger: pino({ level: 'silent' }),
+          reuploadRequest: sock.updateMediaMessage
+        }
+      );
+      if (buffer && buffer.length > 0) return buffer;
+    } catch (err) {
+      console.warn(`[GATEWAY:${shopId}] Download attempt ${attempt}/${retries} failed for ${msg.key?.id}: ${err.message}`);
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 1200 * attempt));
+      } else {
+        throw err;
+      }
+    }
+  }
+  return null;
+}
+
+async function processInboundMessage(sock, shopId, msg) {
+  if (!msg || !msg.message || msg.key?.fromMe) return;
+
+  const senderJid = msg.key?.remoteJid || '';
+  if (senderJid === 'status@broadcast' || senderJid.includes('broadcast') || senderJid.endsWith('@g.us')) {
+    return;
+  }
+
+  const msgTimestamp = Number(msg.messageTimestamp || 0);
+  if (msgTimestamp > 0 && Math.floor(Date.now() / 1000) - msgTimestamp > 7200) {
+    return;
+  }
+
+  const { type: mediaType, media, rootMsg } = unwrapMediaMessage(msg.message);
+  if (!mediaType || !media) return;
+
+  if (!media.mediaKey) {
+    console.log(`[GATEWAY:${shopId}] Deferring ${msg.key?.id} (mediaKey not hydrated yet).`);
+    return;
+  }
+
+  const rawMime = (media.mimetype || '').split(';')[0].toLowerCase();
+  const detectedMime = rawMime || (mediaType === 'imageMessage' ? 'image/jpeg' : 'application/pdf');
+  const fileExt = path.extname(media.fileName || '').toLowerCase();
+
+  if (!ALLOWED_MIME_TYPES.has(detectedMime) && !ALLOWED_EXTENSIONS.has(fileExt)) {
+    return;
+  }
+
+  if (isAlreadyProcessed(shopId, msg.key?.id)) return;
+
+  const customerPhone = extractPhoneNumber(msg);
+  console.log(`[GATEWAY:${shopId}] Downloading ${mediaType} (${detectedMime}) from ${customerPhone} [id=${msg.key?.id}]...`);
+
+  try {
+    const buffer = await downloadWithRetry(sock, msg, rootMsg, shopId, 2);
+    if (!buffer || buffer.length === 0) return;
+
+    const originalFilename = mediaType === 'imageMessage'
+      ? `${msg.key.id}.jpg`
+      : (media.fileName || `${msg.key.id}.pdf`);
+
+    const safeFolder = `${shopId}_${customerPhone.replace(/[^a-zA-Z0-9]/g, '_')}`;
+    const customerDir = path.join(INGRESS_BASE_DIR, safeFolder);
+    if (!fs.existsSync(customerDir)) fs.mkdirSync(customerDir, { recursive: true });
+
+    const destinationPath = path.join(customerDir, `${Date.now()}_${originalFilename}`);
+    fs.writeFileSync(destinationPath, buffer);
+
+    await axios.post(FASTAPI_ENDPOINT, {
+      shop_id: shopId,
+      customer_phone: customerPhone,
+      message_id: msg.key.id,
+      file_path: destinationPath,
+      original_filename: originalFilename,
+      mime_type: detectedMime,
+      file_size: buffer.length,
+      timestamp: Date.now() / 1000
+    }, { timeout: 10000 });
+
+    console.log(`[GATEWAY:${shopId}] Forwarded "${originalFilename}" (${buffer.length} bytes) to FastAPI.`);
+  } catch (err) {
+    processedMessageIds.delete(`${shopId}:${msg.key?.id}`);
+    console.error(`[GATEWAY:${shopId}] Failed processing ${msg.key?.id}:`, err.message);
   }
 }
 
@@ -149,7 +300,6 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
   if (activeSockets.has(shopId)) return activeSockets.get(shopId);
   if (socketInitLocks.has(shopId)) return socketInitLocks.get(shopId);
 
-  // Evict only unpaired sockets so active paired shops never drop
   if (activeSockets.size >= MAX_ACTIVE_SOCKETS) {
     for (const key of activeSockets.keys()) {
       if (key !== shopId && !connectedShops.has(key)) {
@@ -176,9 +326,9 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
         printQRInTerminal: false,
         syncFullHistory: false,
         markOnlineOnConnect: true,
-        logger: pino({ level: 'fatal' }),
+        logger: pino({ level: 'error' }),
         browser: ['PrintFlow Counter', 'Chrome', '122.0.0'],
-        keepAliveIntervalMs: 25000,
+        keepAliveIntervalMs: 15000,
         defaultQueryTimeoutMs: 60000,
         connectTimeoutMs: 60000,
         retryRequestDelayMs: 500
@@ -192,7 +342,6 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
-          reconnectAttempts.set(shopId, 0);
           connectedShops.delete(shopId);
           try {
             const qrDataUrl = await QRCode.toDataURL(qr, {
@@ -233,8 +382,8 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
           if (isExplicitLogout) {
             console.log(`[GATEWAY:${shopId}] Logged out (401). Wiping credentials.`);
             wipeAuthDirectory(shopId);
-          } else if (isRestartRequired || isPairedSession || attempts <= 3) {
-            const delay = Math.min(2000 * attempts, 15000);
+          } else if (isRestartRequired || isPairedSession || attempts <= 2) {
+            const delay = Math.min(1500 * attempts, 10000);
             console.log(`[GATEWAY:${shopId}] Closed (code=${statusCode}, paired=${isPairedSession}). Retry ${attempts} in ${delay}ms...`);
             setTimeout(() => getOrInitSocket(shopId, false), delay);
           } else {
@@ -254,57 +403,15 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
       });
 
       sock.ev.on('messages.upsert', async ({ messages, type }) => {
-        if (!['notify', 'append'].includes(type)) return;
-        for (const msg of messages) {
-          if (!msg.message || msg.key?.fromMe) continue;
-          const senderJid = msg.key?.remoteJid || '';
-          if (senderJid === 'status@broadcast' || senderJid.includes('broadcast') || senderJid.endsWith('@g.us')) continue;
+        for (const msg of messages || []) {
+          await processInboundMessage(sock, shopId, msg);
+        }
+      });
 
-          // Allow up to 2 hours (7200s) for offline catch-up messages
-          const msgTimestamp = Number(msg.messageTimestamp || 0);
-          if (msgTimestamp > 0 && Math.floor(Date.now() / 1000) - msgTimestamp > 7200) continue;
-
-          const { type: mediaType, media, rootMsg } = unwrapMediaMessage(msg.message);
-          if (!mediaType || !media || !media.mediaKey) continue;
-
-          const rawMime = (media.mimetype || '').split(';')[0].toLowerCase();
-          const detectedMime = rawMime || (mediaType === 'imageMessage' ? 'image/jpeg' : 'application/pdf');
-          const fileExt = path.extname(media.fileName || '').toLowerCase();
-          if (!ALLOWED_MIME_TYPES.has(detectedMime) && !ALLOWED_EXTENSIONS.has(fileExt)) continue;
-
-          const customerPhone = extractPhoneNumber(msg);
-          try {
-            const buffer = await downloadMediaMessage(
-              { ...msg, message: rootMsg },
-              'buffer',
-              {},
-              { reuploadRequest: sock.updateMediaMessage }
-            );
-            if (!buffer || buffer.length === 0) continue;
-
-            const originalFilename = mediaType === 'imageMessage'
-              ? `${msg.key.id}.jpg`
-              : (media.fileName || `${msg.key.id}.pdf`);
-
-            const safeFolder = `${shopId}_${customerPhone.replace(/[^a-zA-Z0-9]/g, '_')}`;
-            const customerDir = path.join(INGRESS_BASE_DIR, safeFolder);
-            if (!fs.existsSync(customerDir)) fs.mkdirSync(customerDir, { recursive: true });
-
-            const destinationPath = path.join(customerDir, `${Date.now()}_${originalFilename}`);
-            fs.writeFileSync(destinationPath, buffer);
-
-            await axios.post(FASTAPI_ENDPOINT, {
-              shop_id: shopId,
-              customer_phone: customerPhone,
-              message_id: msg.key.id,
-              file_path: destinationPath,
-              original_filename: originalFilename,
-              mime_type: detectedMime,
-              file_size: buffer.length,
-              timestamp: Date.now() / 1000
-            }, { timeout: 10000 });
-          } catch (err) {
-            console.error(`[GATEWAY:${shopId}] Download error on ${msg.key.id}:`, err.message);
+      sock.ev.on('messages.update', async (updates) => {
+        for (const item of updates || []) {
+          if (item?.update?.message) {
+            await processInboundMessage(sock, shopId, { key: item.key, message: item.update.message });
           }
         }
       });
@@ -318,6 +425,27 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
   socketInitLocks.set(shopId, initPromise);
   return initPromise;
 }
+
+// Active Liveness Watchdog: detects silent half-open sockets & recycles them without logging out
+setInterval(async () => {
+  for (const shopId of Array.from(connectedShops)) {
+    const sock = activeSockets.get(shopId);
+    if (!sock) {
+      connectedShops.delete(shopId);
+      continue;
+    }
+    try {
+      await Promise.race([
+        sock.sendPresenceUpdate('available'),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Presence ping timeout')), 10000))
+      ]);
+    } catch (err) {
+      console.warn(`[GATEWAY-WATCHDOG:${shopId}] Stalled socket (${err.message}). Soft-reconnecting...`);
+      await destroySocket(shopId);
+      setTimeout(() => getOrInitSocket(shopId, false), 1000);
+    }
+  }
+}, 45000);
 
 const server = express();
 server.use(cors());
@@ -353,13 +481,23 @@ server.post('/api/gateway/init', async (req, res) => {
   }
 });
 
+server.post('/api/gateway/soft-reconnect', async (req, res) => {
+  const shopId = req.body.shop_id || 'default';
+  if (!hasSavedCredentials(shopId)) {
+    return res.json({ status: 'NO_CREDENTIALS', shop_id: shopId });
+  }
+  purgeCorruptSignalSessions(shopId);
+  await destroySocket(shopId);
+  await getOrInitSocket(shopId, false);
+  return res.json({ status: 'RECONNECTING', shop_id: shopId });
+});
+
 server.post('/api/gateway/logout', async (req, res) => {
   const shopId = req.body.shop_id || 'default';
   const sock = activeSockets.get(shopId);
 
   if (sock) {
     try {
-      // Explicitly notify WhatsApp servers to unlink this Linked Device on the phone
       await Promise.race([
         sock.logout(),
         new Promise((resolve) => setTimeout(resolve, 4000))
@@ -382,7 +520,6 @@ server.post('/api/gateway/logout', async (req, res) => {
   return res.json({ status: 'LOGGED_OUT', shop_id: shopId });
 });
 
-// Auto-restore all previously paired shop sessions on startup/restart
 function restoreExistingSessions() {
   if (!fs.existsSync(AUTH_BASE_DIR)) return;
   const entries = fs.readdirSync(AUTH_BASE_DIR, { withFileTypes: true });

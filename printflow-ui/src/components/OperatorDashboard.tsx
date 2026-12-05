@@ -131,7 +131,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({ shopId = '
   const syncSessionsSnapshot = useCallback(async (manual = false) => {
     if (manual) setIsSyncingQueue(true);
     try {
-      const res = await fetch(`${API_BASE}/api/v1/sessions?shop_id=${shopId}`);
+      const res = await fetch(`${API_BASE}/api/v1/sessions?shop_id=${shopId}&force_wake=${manual}`);
       if (res.ok) {
         const data = await res.json();
         const list: SessionState[] = data.sessions || [];

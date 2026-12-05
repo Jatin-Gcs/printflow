@@ -95,10 +95,19 @@ def recalculate_session_sheets(session: SessionState):
     )
     session.total_sheets = s_count + math.ceil(d_count / 2)
 
+def delete_session_disk_artifacts(session: SessionState):
+    """Deletes all raw ingress files, normalized PDFs, and empty customer folders for a session."""
+    paths = []
+    for doc in session.documents:
+        paths.append(getattr(doc, "source_path", None))
+        paths.append(getattr(doc, "normalized_path", None))
+    cleaner_service.purge_session_files(session.session_id, paths)
+
 def on_session_purged_callback(session_id: str):
     for shop_id, sessions in shop_sessions.items():
         if session_id in sessions:
             session = sessions.pop(session_id)
+            delete_session_disk_artifacts(session)
             phone_map = shop_phone_map.get(shop_id, {})
             if session.customer_phone in phone_map and phone_map[session.customer_phone] == session_id:
                 del phone_map[session.customer_phone]
@@ -134,6 +143,7 @@ async def schedule_delayed_purge(shop_id: str, session_id: str, delay_seconds: i
     sessions = shop_sessions.get(shop_id, {})
     session = sessions.get(session_id)
     if session and session.status == SessionStatus.COMPLETED:
+        delete_session_disk_artifacts(session)
         cleaner_service.execute_purge_sweep()
         sessions.pop(session_id, None)
         phone_map = shop_phone_map.get(shop_id, {})
@@ -221,7 +231,6 @@ async def list_shop_sessions(shop_id: str = "default", force_wake: bool = False)
 
 @app.get(f"{settings.API_V1_STR}/gateway/status")
 async def get_gateway_status(shop_id: str = "default"):
-    # Verify actual live socket health with Node sidecar so sleeping sockets always wake up
     try:
         health_res = requests.get(f"{GATEWAY_SIDECAR_URL}/api/gateway/health", params={"shop_id": shop_id}, timeout=3)
         if health_res.ok:
@@ -596,6 +605,9 @@ async def complete_session(session_id: str, shop_id: str = "default"):
     if not session:
         raise HTTPException(status_code=404, detail="Session not found.")
 
+    # Immediately delete raw ingress files, normalized PDFs, and empty customer folders on handover
+    delete_session_disk_artifacts(session)
+
     session.status = SessionStatus.COMPLETED
     session.last_activity_at = time.time()
     try:
@@ -613,8 +625,10 @@ async def clear_all_completed_sessions(shop_id: str = "default"):
     completed_ids = [sid for sid, s in sessions.items() if s.status == SessionStatus.COMPLETED]
     for sid in completed_ids:
         session = sessions.pop(sid, None)
-        if session and session.customer_phone in phone_map and phone_map[session.customer_phone] == sid:
-            del phone_map[session.customer_phone]
+        if session:
+            delete_session_disk_artifacts(session)
+            if session.customer_phone in phone_map and phone_map[session.customer_phone] == sid:
+                del phone_map[session.customer_phone]
         try:
             await ws_manager.broadcast_event(f"SESSION_PURGED:{shop_id}", {"session_id": sid})
         except Exception:

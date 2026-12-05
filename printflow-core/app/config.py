@@ -4,14 +4,18 @@ from pathlib import Path
 from pydantic import computed_field
 from pydantic_settings import BaseSettings
 
+# Resolve repo root deterministically: printflow-core/app/config.py -> printflow/
+REPO_ROOT_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_UNIX_STORAGE = REPO_ROOT_DIR / "storage"
+
 class Settings(BaseSettings):
     PROJECT_NAME: str = "PrintFlow Core Engine"
     API_V1_STR: str = "/api/v1"
 
-    # Base Storage Directory
+    # Base Storage Directory (shared with printflow-gateway)
     BASE_STORAGE_DIR: Path = (
         Path("C:/PrintShopManager/storage") if sys.platform == "win32"
-        else Path(os.getenv("BASE_STORAGE_DIR", "../../storage")).resolve()
+        else Path(os.getenv("BASE_STORAGE_DIR", str(DEFAULT_UNIX_STORAGE))).resolve()
     )
 
     # Executable Paths
@@ -25,9 +29,9 @@ class Settings(BaseSettings):
         else Path("/usr/bin/soffice")
     )
 
-    # Operational Windows & Timeouts
+    # Operational Windows & Timeouts (15-minute strict ephemeral TTL)
     SESSION_WINDOW_SECONDS: int = 120
-    SESSION_TTL_SECONDS: int = 3600
+    SESSION_TTL_SECONDS: int = 900
     OFFICE_CONVERT_TIMEOUT_SECONDS: int = 45
     SPOOL_POLL_TIMEOUT_SECONDS: int = 60
 

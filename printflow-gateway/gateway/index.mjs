@@ -323,7 +323,7 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
         markOnlineOnConnect: true,
         emitOwnEvents: false,
         logger: pino({ level: 'error' }),
-        browser: Browsers.ubuntu('Chrome'),
+        browser: ['Ubuntu', 'PrintFlow Counter', '1.0.0'],
         keepAliveIntervalMs: 15000,
         defaultQueryTimeoutMs: 25000,
         connectTimeoutMs: 30000,

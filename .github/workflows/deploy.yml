@@ -38,10 +38,10 @@ jobs:
 
             echo ">>> Updating Node dependencies if package.json changed..."
             cd /home/ubuntu/printflow/printflow-gateway
-            npm install --quiet
+            npm install --omit=dev --quiet
 
             echo ">>> Restarting PM2 background services..."
-            pm2 restart all
+            pm2 restart all --update-env
 
             echo ">>> Deployment completed successfully!"
             pm2 status

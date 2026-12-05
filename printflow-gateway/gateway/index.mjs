@@ -138,7 +138,6 @@ function wipeAuthDirectory(shopId) {
   }
 }
 
-// Deletes ONLY corrupted Signal session-*.json files while preserving creds.json (keeps WhatsApp paired)
 function purgeCorruptSignalSessions(shopId) {
   const shopAuthFolder = path.join(AUTH_BASE_DIR, shopId);
   if (!fs.existsSync(shopAuthFolder)) return 0;
@@ -173,30 +172,45 @@ async function destroySocket(shopId) {
   }
 }
 
-async function healSignalSession(shopId) {
+async function healSignalSession(shopId, reason = 'Signal decryption failure') {
   if (!hasSavedCredentials(shopId)) return;
   const now = Date.now();
   const lastHeal = lastSignalHealAt.get(shopId) || 0;
-  if (now - lastHeal < 15000) return; // Cooldown 15s to prevent thrashing
+  if (now - lastHeal < 12000) return; // 12s cooldown
   lastSignalHealAt.set(shopId, now);
 
   const removed = purgeCorruptSignalSessions(shopId);
-  console.warn(`[GATEWAY-HEAL:${shopId}] Bad MAC detected! Purged ${removed} stale Signal session file(s) & soft-reconnecting...`);
+  console.warn(`[GATEWAY-HEAL:${shopId}] ${reason}. Purged ${removed} Signal session(s) & soft-reconnecting...`);
   await destroySocket(shopId);
-  setTimeout(() => getOrInitSocket(shopId, false), 800);
+  setTimeout(() => getOrInitSocket(shopId, false), 600);
 }
 
-// Intercept libsignal console errors ("Bad MAC" / "Failed to decrypt message") to trigger self-healing
-const origConsoleError = console.error.bind(console);
-console.error = (...args) => {
-  origConsoleError(...args);
-  const text = args.map((a) => (a instanceof Error ? a.stack || a.message : String(a))).join(' ');
-  if (text.includes('Bad MAC') || text.includes('Failed to decrypt message with any known session')) {
-    for (const shopId of Array.from(connectedShops)) {
-      healSignalSession(shopId).catch(() => {});
+// Custom Pino stream per shop: catches inbound (fromMe === false) SessionError / Bad MAC immediately & suppresses noisy self-sync logs
+function createShopBaileysLogger(shopId) {
+  return pino(
+    { level: 'error' },
+    {
+      write(chunk) {
+        try {
+          const entry = JSON.parse(chunk);
+          const isIncoming = entry?.key && entry.key.fromMe === false;
+          const errType = entry?.err?.type || '';
+          const errMsg = entry?.err?.message || entry?.msg || '';
+
+          if (
+            isIncoming &&
+            (errType === 'SessionError' ||
+              errMsg.includes('Bad MAC') ||
+              errMsg.includes('No session') ||
+              errMsg.includes('Failed to decrypt'))
+          ) {
+            healSignalSession(shopId, `Inbound ${errType || 'decrypt error'}: ${errMsg}`).catch(() => {});
+          }
+        } catch (_) {}
+      }
     }
-  }
-};
+  );
+}
 
 async function downloadWithRetry(sock, msg, rootMsg, shopId, retries = 2) {
   for (let attempt = 1; attempt <= retries; attempt++) {
@@ -326,7 +340,7 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
         printQRInTerminal: false,
         syncFullHistory: false,
         markOnlineOnConnect: true,
-        logger: pino({ level: 'error' }),
+        logger: createShopBaileysLogger(shopId),
         browser: ['PrintFlow Counter', 'Chrome', '122.0.0'],
         keepAliveIntervalMs: 15000,
         defaultQueryTimeoutMs: 60000,

@@ -3,8 +3,10 @@ import makeWASocket, {
   useMultiFileAuthState,
   downloadMediaMessage,
   jidNormalizedUser,
-  fetchLatestBaileysVersion
-} from '@whiskeysockets/baileys';
+  fetchLatestWaWebVersion,
+  fetchLatestBaileysVersion,
+  Browsers
+} from 'baileys';
 import fs from 'fs';
 import path from 'path';
 import axios from 'axios';
@@ -43,8 +45,8 @@ const socketInitLocks = new Map();
 const latestQrPerShop = new Map();
 const reconnectAttempts = new Map();
 const processedMessageIds = new Map();
-const pendingMediaMessages = new Map(); // `${shopId}:${msgId}` -> cached msg stub awaiting mediaKey
-const lastSignalHealAt = new Map();
+const recentMessagesStore = new Map(); // `${shopId}:${msgId}` -> proto.IMessage for instant getMessage retry resolution
+const lastActivityAt = new Map();
 
 let cachedWaVersion = null;
 let cachedWaVersionAt = 0;
@@ -55,15 +57,28 @@ async function getWaVersion() {
     return cachedWaVersion;
   }
   try {
-    const { version } = await fetchLatestBaileysVersion();
-    cachedWaVersion = version;
-    cachedWaVersionAt = now;
-    console.log(`[GATEWAY] Using WhatsApp Web version: ${version.join('.')}`);
-    return version;
-  } catch (err) {
-    console.warn('[GATEWAY] fetchLatestBaileysVersion fallback:', err.message);
-    return cachedWaVersion || [2, 3000, 1025190524];
-  }
+    if (typeof fetchLatestWaWebVersion === 'function') {
+      const res = await fetchLatestWaWebVersion({});
+      if (res?.isLatest && Array.isArray(res.version)) {
+        cachedWaVersion = res.version;
+        cachedWaVersionAt = now;
+        console.log(`[GATEWAY] Synced live WhatsApp Web version: ${res.version.join('.')}`);
+        return res.version;
+      }
+    }
+  } catch (_) {}
+
+  try {
+    const res = await fetchLatestBaileysVersion();
+    if (Array.isArray(res?.version)) {
+      cachedWaVersion = res.version;
+      cachedWaVersionAt = now;
+      console.log(`[GATEWAY] Using Baileys version: ${res.version.join('.')}`);
+      return res.version;
+    }
+  } catch (_) {}
+
+  return cachedWaVersion;
 }
 
 function formatMaskedPhone(digits) {
@@ -113,7 +128,7 @@ function isAlreadyProcessed(shopId, msgId) {
   if (!msgId) return false;
   const key = `${shopId}:${msgId}`;
   const now = Date.now();
-  if (processedMessageIds.size > 500) {
+  if (processedMessageIds.size > 1000) {
     for (const [k, ts] of processedMessageIds.entries()) {
       if (now - ts > 30 * 60 * 1000) processedMessageIds.delete(k);
     }
@@ -124,8 +139,7 @@ function isAlreadyProcessed(shopId, msgId) {
 }
 
 function hasSavedCredentials(shopId) {
-  const credsPath = path.join(AUTH_BASE_DIR, shopId, 'creds.json');
-  return fs.existsSync(credsPath);
+  return fs.existsSync(path.join(AUTH_BASE_DIR, shopId, 'creds.json'));
 }
 
 function wipeAuthDirectory(shopId) {
@@ -173,54 +187,6 @@ async function destroySocket(shopId) {
   }
 }
 
-async function healSignalSession(shopId, reason = 'Bad MAC decryption failure') {
-  if (!hasSavedCredentials(shopId)) return;
-  const now = Date.now();
-  const lastHeal = lastSignalHealAt.get(shopId) || 0;
-  if (now - lastHeal < 30000) return; // 30s cooldown
-  lastSignalHealAt.set(shopId, now);
-
-  const removed = purgeCorruptSignalSessions(shopId);
-  console.warn(`[GATEWAY-HEAL:${shopId}] ${reason}. Purged ${removed} Signal session(s) & soft-reconnecting...`);
-  await destroySocket(shopId);
-  setTimeout(() => getOrInitSocket(shopId, false), 800);
-}
-
-// Proactively ensure PreKeys are uploaded cleanly after socket connects so senders never wait 60s on a 408 timeout
-async function ensurePreKeysUploaded(sock, shopId, attempt = 1) {
-  if (!sock || !connectedShops.has(shopId)) return;
-  try {
-    if (typeof sock.uploadPreKeysToServerIfRequired === 'function') {
-      await sock.uploadPreKeysToServerIfRequired();
-    }
-  } catch (err) {
-    if (attempt < 3 && connectedShops.has(shopId)) {
-      console.warn(`[GATEWAY:${shopId}] PreKey sync retry ${attempt}/3 (${err.message})...`);
-      setTimeout(() => ensurePreKeysUploaded(sock, shopId, attempt + 1), 2500 * attempt);
-    }
-  }
-}
-
-// Custom Pino stream per shop: ONLY trigger self-heal on genuine "Bad MAC" corruption (NEVER normal "No session" first-contact handshakes)
-function createShopBaileysLogger(shopId) {
-  return pino(
-    { level: 'error' },
-    {
-      write(chunk) {
-        try {
-          const entry = JSON.parse(chunk);
-          const isIncoming = entry?.key && entry.key.fromMe === false;
-          const errMsg = entry?.err?.message || entry?.msg || '';
-
-          if (isIncoming && errMsg.includes('Bad MAC')) {
-            healSignalSession(shopId, `Inbound Bad MAC: ${errMsg}`).catch(() => {});
-          }
-        } catch (_) {}
-      }
-    }
-  );
-}
-
 async function downloadWithRetry(sock, msg, rootMsg, shopId, retries = 3) {
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
@@ -235,9 +201,8 @@ async function downloadWithRetry(sock, msg, rootMsg, shopId, retries = 3) {
       );
       if (buffer && buffer.length > 0) return buffer;
     } catch (err) {
-      console.warn(`[GATEWAY:${shopId}] Download attempt ${attempt}/${retries} failed for ${msg.key?.id}: ${err.message}`);
       if (attempt < retries) {
-        await new Promise((r) => setTimeout(r, 1200 * attempt));
+        await new Promise((r) => setTimeout(r, 400 * attempt));
       } else {
         throw err;
       }
@@ -246,21 +211,17 @@ async function downloadWithRetry(sock, msg, rootMsg, shopId, retries = 3) {
   return null;
 }
 
-async function processInboundMessage(sock, shopId, rawMsg) {
-  if (!rawMsg || !rawMsg.key || rawMsg.key.fromMe) return;
+async function processInboundMessage(sock, shopId, msg) {
+  lastActivityAt.set(shopId, Date.now());
+  if (!msg || !msg.message || msg.key?.fromMe) return;
 
-  const cacheKey = `${shopId}:${rawMsg.key.id}`;
-  const cachedStub = pendingMediaMessages.get(cacheKey);
-  const msg = cachedStub
-    ? {
-        ...cachedStub,
-        ...rawMsg,
-        key: { ...cachedStub.key, ...rawMsg.key },
-        message: rawMsg.message || cachedStub.message
-      }
-    : rawMsg;
-
-  if (!msg.message) return;
+  if (msg.key?.id) {
+    recentMessagesStore.set(`${shopId}:${msg.key.id}`, msg.message);
+    if (recentMessagesStore.size > 500) {
+      const oldest = recentMessagesStore.keys().next().value;
+      if (oldest) recentMessagesStore.delete(oldest);
+    }
+  }
 
   const senderJid = msg.key?.remoteJid || '';
   if (senderJid === 'status@broadcast' || senderJid.includes('broadcast') || senderJid.endsWith('@g.us')) {
@@ -273,30 +234,7 @@ async function processInboundMessage(sock, shopId, rawMsg) {
   }
 
   const { type: mediaType, media, rootMsg } = unwrapMediaMessage(msg.message);
-  if (!mediaType || !media) return;
-
-  // If mediaKey isn't hydrated yet, cache the stub and actively request reupload after 2.5s instead of waiting 60s
-  if (!media.mediaKey) {
-    if (!pendingMediaMessages.has(cacheKey)) {
-      pendingMediaMessages.set(cacheKey, msg);
-      setTimeout(() => pendingMediaMessages.delete(cacheKey), 5 * 60 * 1000);
-      console.log(`[GATEWAY:${shopId}] Deferring ${msg.key.id} (awaiting mediaKey hydration)...`);
-
-      setTimeout(async () => {
-        if (pendingMediaMessages.has(cacheKey) && typeof sock.updateMediaMessage === 'function') {
-          try {
-            const hydrated = await sock.updateMediaMessage(msg);
-            if (hydrated?.message) {
-              await processInboundMessage(sock, shopId, hydrated);
-            }
-          } catch (_) {}
-        }
-      }, 2500);
-    }
-    return;
-  }
-
-  pendingMediaMessages.delete(cacheKey);
+  if (!mediaType || !media || !media.mediaKey) return;
 
   const rawMime = (media.mimetype || '').split(';')[0].toLowerCase();
   const detectedMime = rawMime || (mediaType === 'imageMessage' ? 'image/jpeg' : 'application/pdf');
@@ -309,7 +247,7 @@ async function processInboundMessage(sock, shopId, rawMsg) {
   if (isAlreadyProcessed(shopId, msg.key?.id)) return;
 
   const customerPhone = extractPhoneNumber(msg);
-  console.log(`[GATEWAY:${shopId}] Downloading ${mediaType} (${detectedMime}) from ${customerPhone} [id=${msg.key?.id}]...`);
+  const t0 = Date.now();
 
   try {
     const buffer = await downloadWithRetry(sock, msg, rootMsg, shopId, 3);
@@ -337,7 +275,7 @@ async function processInboundMessage(sock, shopId, rawMsg) {
       timestamp: Date.now() / 1000
     }, { timeout: 10000 });
 
-    console.log(`[GATEWAY:${shopId}] Forwarded "${originalFilename}" (${buffer.length} bytes) to FastAPI.`);
+    console.log(`[GATEWAY:${shopId}] Instant forward "${originalFilename}" (${buffer.length}B) in ${Date.now() - t0}ms`);
   } catch (err) {
     processedMessageIds.delete(`${shopId}:${msg.key?.id}`);
     console.error(`[GATEWAY:${shopId}] Failed processing ${msg.key?.id}:`, err.message);
@@ -348,7 +286,7 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
   if (forceReinit) {
     await destroySocket(shopId);
     wipeAuthDirectory(shopId);
-    await new Promise((r) => setTimeout(r, 250));
+    await new Promise((r) => setTimeout(r, 200));
   }
 
   if (activeSockets.has(shopId)) return activeSockets.get(shopId);
@@ -357,7 +295,6 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
   if (activeSockets.size >= MAX_ACTIVE_SOCKETS) {
     for (const key of activeSockets.keys()) {
       if (key !== shopId && !connectedShops.has(key)) {
-        console.log(`[GATEWAY] Evicting unpaired socket ${key} to stay within memory limit.`);
         await destroySocket(key);
         break;
       }
@@ -375,21 +312,25 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
       const { state, saveCreds } = await useMultiFileAuthState(shopAuthFolder);
 
       const sock = makeWASocket({
-        version,
+        ...(version ? { version } : {}),
         auth: state,
         printQRInTerminal: false,
         syncFullHistory: false,
         markOnlineOnConnect: true,
         emitOwnEvents: false,
-        logger: createShopBaileysLogger(shopId),
-        browser: ['PrintFlow Counter', 'Chrome', '122.0.0'],
+        logger: pino({ level: 'fatal' }),
+        browser: Browsers.macOS('Chrome'),
         keepAliveIntervalMs: 15000,
-        defaultQueryTimeoutMs: 20000,
+        defaultQueryTimeoutMs: 25000,
         connectTimeoutMs: 30000,
-        retryRequestDelayMs: 500
+        retryRequestDelayMs: 250,
+        getMessage: async (key) => {
+          return recentMessagesStore.get(`${shopId}:${key.id}`) || undefined;
+        }
       });
 
       activeSockets.set(shopId, sock);
+      lastActivityAt.set(shopId, Date.now());
 
       sock.ev.on('creds.update', saveCreds);
 
@@ -438,37 +379,34 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
             console.log(`[GATEWAY:${shopId}] Logged out (401). Wiping credentials.`);
             wipeAuthDirectory(shopId);
           } else if (isRestartRequired || isPairedSession || attempts <= 2) {
-            const delay = Math.min(1500 * attempts, 10000);
-            console.log(`[GATEWAY:${shopId}] Closed (code=${statusCode}, paired=${isPairedSession}). Retry ${attempts} in ${delay}ms...`);
+            const delay = isRestartRequired ? 300 : Math.min(1000 * attempts, 8000);
+            console.log(`[GATEWAY:${shopId}] Closed (code=${statusCode}, paired=${isPairedSession}). Reconnecting in ${delay}ms...`);
             setTimeout(() => getOrInitSocket(shopId, false), delay);
-          } else {
-            console.warn(`[GATEWAY:${shopId}] Stopped retries for unpaired session (code=${statusCode}) to protect heap.`);
           }
         } else if (connection === 'open') {
-          console.log(`[GATEWAY:${shopId}] Connected to WhatsApp Web.`);
+          console.log(`[GATEWAY:${shopId}] Connected to WhatsApp Web (v7).`);
           reconnectAttempts.set(shopId, 0);
           connectedShops.add(shopId);
+          lastActivityAt.set(shopId, Date.now());
           latestQrPerShop.delete(shopId);
           axios.post(FASTAPI_QR_ENDPOINT, {
             shop_id: shopId,
             status: 'CONNECTED',
             qr_image: null
           }).catch(() => {});
-
-          setTimeout(() => ensurePreKeysUploaded(sock, shopId, 1), 2000);
         }
       });
 
-      sock.ev.on('messages.upsert', async ({ messages }) => {
+      sock.ev.on('messages.upsert', ({ messages }) => {
         for (const msg of messages || []) {
-          await processInboundMessage(sock, shopId, msg);
+          processInboundMessage(sock, shopId, msg);
         }
       });
 
-      sock.ev.on('messages.update', async (updates) => {
+      sock.ev.on('messages.update', (updates) => {
         for (const item of updates || []) {
           if (item?.update?.message) {
-            await processInboundMessage(sock, shopId, { key: item.key, message: item.update.message });
+            processInboundMessage(sock, shopId, { key: item.key, message: item.update.message });
           }
         }
       });
@@ -483,7 +421,7 @@ async function getOrInitSocket(shopId = 'default', forceReinit = false) {
   return initPromise;
 }
 
-// Active Liveness Watchdog: detects silent half-open sockets & recycles them without logging out
+// Zero-Sleep Keepalive Watchdog: runs every 25s to prevent AWS NAT / WhatsApp WebSocket idle drops
 setInterval(async () => {
   for (const shopId of Array.from(connectedShops)) {
     const sock = activeSockets.get(shopId);
@@ -494,15 +432,16 @@ setInterval(async () => {
     try {
       await Promise.race([
         sock.sendPresenceUpdate('available'),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Presence ping timeout')), 10000))
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Keepalive timeout')), 8000))
       ]);
+      lastActivityAt.set(shopId, Date.now());
     } catch (err) {
-      console.warn(`[GATEWAY-WATCHDOG:${shopId}] Stalled socket (${err.message}). Soft-reconnecting...`);
+      console.warn(`[GATEWAY-KEEPALIVE:${shopId}] Socket stalled (${err.message}). Reconnecting in 500ms...`);
       await destroySocket(shopId);
-      setTimeout(() => getOrInitSocket(shopId, false), 1000);
+      setTimeout(() => getOrInitSocket(shopId, false), 500);
     }
   }
-}, 45000);
+}, 25000);
 
 const server = express();
 server.use(cors());
